@@ -1,0 +1,99 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    # 网关里 lb://agent-core 用的就是这个名字
+    name: agent-core
+
+  cloud:
+    nacos:
+      discovery:
+        server-addr: 127.0.0.1:8848
+        namespace: public
+        group: DEFAULT_GROUP
+        metadata:
+          version: v1
+          desc: ReAct 智能体核心（运维诊断）
+
+    # ==================== OpenFeign 配置 ====================
+    openfeign:
+      client:
+        config:
+          default:
+            # 工具调用链路上的两个服务都是内网轻量查询，超时给短一点，
+            # 让"服务挂了"这件事快速暴露成 Observation 交给大模型处理，而不是把请求线程挂死
+            connect-timeout: 3000
+            read-timeout: 15000
+      # 打开 Feign 的日志，能看到每次远程调用的请求行、请求头和耗时（联调排查神器）
+      # 级别在下面 logging.level 里配置
+  # ============ 大模型：DeepSeek（OpenAI 兼容协议）============
+  #
+  # 【必读】api-key 请通过环境变量注入，不要提交到 git：
+  #   Windows PowerShell:  $env:DEEPSEEK_API_KEY="sk-xxxxxxxx"
+  #   IDEA: Run/Debug Configurations -> Environment variables 里加 DEEPSEEK_API_KEY
+  # 如果不配，服务能正常启动、/api/agent/tools 也能看，
+  # 但真正发起诊断时会收到 DeepSeek 返回的 401，接口会返回"大模型调用失败"的提示。
+  ai:
+    openai:
+      # 【重要】api-key 必须通过环境变量注入，不要把真实 Key 写在这个文件里（会跟着 git 提交泄露）。
+      #
+      # 语法说明：${DEEPSEEK_API_KEY:默认值}
+      #   冒号前面是环境变量名，冒号后面是"取不到时用的默认值"。
+      #   写成 ${sk-xxx} 是错的 —— 那会被当成"去查一个名叫 sk-xxx 的配置项"，
+      #   结果是启动直接报 Could not resolve placeholder。
+      #
+      # 三种配置方式（任选其一）：
+      #   1) 当前终端临时生效（推荐，最简单）：
+      #        PowerShell:  $env:DEEPSEEK_API_KEY="sk-你的key"; java -jar agent-core-1.0.0.jar
+      #   2) IDEA：Run/Debug Configurations -> Environment variables 里加 DEEPSEEK_API_KEY
+      #   3) 永久写入用户环境变量：setx DEEPSEEK_API_KEY "sk-你的key"（要重开终端生效）
+      #
+      # 【坑】默认值必须是纯 ASCII！api-key 最终会作为 HTTP 请求头 Authorization 的值发出去，
+      # 而 HTTP 头不允许非 ASCII 字符。曾经这里写成中文占位符，流式接口直接报
+      # WebClientRequestException: invalid header value，连 DeepSeek 都没请求到，
+      # 排查时非常容易被误导成"网络问题"。
+      api-key: ${DEEPSEEK_API_KEY:sk-REPLACE_WITH_YOUR_DEEPSEEK_KEY}
+      # 关键：Spring AI 会在 base-url 后面拼 /v1/chat/completions，
+      # 所以这里只写到域名，不要写成 https://api.deepseek.com/v1（会变成 /v1/v1/...）
+      base-url: https://api.deepseek.com
+      chat:
+        options:
+          # 显式写 deepseek-flash（快、便宜，适合多轮 ReAct）。
+          # 注：deepseek-chat 目前是它的别名，也能用；但别名不在 /v1/models 列表里，
+          # 属于隐式约定，演示项目建议写明确可查的模型名。想要更强推理可换 deepseek-v4-pro。
+          model: deepseek-flash
+          # 诊断场景要的是稳定复现的推理，不是创意写作，温度调低
+          temperature: 0.2
+          # 【重要】deepseek-flash / deepseek-v4-pro 是推理模型，会先产出 reasoning_content（思考过程），
+          # 而推理 token 同样占用 max-tokens 预算。给太小（比如 2048）时，
+          # 推理一长，ReAct 要求的那段 JSON 就会被截断 → 解析失败 → 降级成"拿半截文本当结论"。
+          # 所以给到 4096，保证"思考 + 结构化输出"都有空间。
+          max-tokens: 4096
+    # 本项目知识库用关键词检索，不需要 Embedding 模型，关掉避免启动时创建无用 Bean
+    model:
+      embedding: none
+
+# ==================== 本项目自定义配置 ====================
+ops-agent:
+  react:
+    # ReAct 最大轮次。给 6 轮：够"先看 ERROR -> 再看 WARN 找线索 -> 查知识库 -> 出报告"，
+    # 又能在模型钻牛角尖时及时止损（每一轮都是一次真金白银的大模型调用）
+    max-steps: 6
+    # 对话记忆保留最近几轮问答
+    memory-max-turns: 5
+  feign:
+    # 本地调试用：填写后 Feign 直连该地址，不再走 Nacos 服务发现。
+    # 留空 = 走服务发现（正常微服务部署方式）。
+    # 典型用法：只想起 log-service 单机，不想启动 Nacos 时
+    #   --ops-agent.feign.log-url=http://127.0.0.1:8082
+    log-url: ""
+    rag-url: ""
+
+logging:
+  level:
+    com.aicoding.opsagent.core: DEBUG
+    # 打印 Feign 的完整请求/响应，确认"工具到底调没调通"时非常有用
+    com.aicoding.opsagent.core.feign: DEBUG
+  pattern:
+    console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"

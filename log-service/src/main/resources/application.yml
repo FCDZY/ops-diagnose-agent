@@ -1,0 +1,34 @@
+server:
+  # log-service 独立端口。注意：网关转发过来时用的是 Nacos 里注册的这个端口，
+  # 所以你改端口不用改网关配置，这也是"服务发现"相比 Nginx 写死 upstream 的好处。
+  port: 8082
+
+spring:
+  application:
+    # 服务名必须和 agent-core 里 @FeignClient(name = "log-service") 保持一致，
+    # 否则 Feign 在 Nacos 里找不到实例，报错 Load balancer does not contain an instance for the service
+    name: log-service
+
+  cloud:
+    nacos:
+      discovery:
+        server-addr: 127.0.0.1:8848
+        namespace: public
+        group: DEFAULT_GROUP
+        # 服务实例的元数据，可以在 Nacos 控制台看到，多实例部署时用于区分
+        metadata:
+          version: v1
+          desc: 短链接业务日志检索（Mock ES）
+
+  # ---------- JSON 时间格式 ----------
+  # 本服务对外的时间字段（请参见 LogEntry.timestamp / LogSearchResult.windowStart）都是预先格式化好的字符串，
+  # 不依赖 Jackson 的日期序列化配置，所以这里不用额外配置时区/格式，避免两端解析不一致。
+  jackson:
+    default-property-inclusion: non_null   # tip 为 null 时不输出该字段，减少无意义的 token 消耗
+
+logging:
+  level:
+    # 打开自己的包，能看到每次检索的入参和结果摘要，联调非常方便
+    com.aicoding.opsagent.log: DEBUG
+  pattern:
+    console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"

@@ -1,0 +1,368 @@
+<div align="center">
+
+# 运维诊断 Agent 微服务系统
+
+**用自然语言提问，让 AI 智能体自主查日志、查知识库，输出带证据链的故障诊断报告**
+
+Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · ReAct Agent · OpenFeign · Nacos · SSE
+
+</div>
+
+---
+
+## 这个项目解决什么问题
+
+线上出故障时，工程师要在**日志系统、知识库、监控面板**之间来回切换，既慢又依赖个人经验。
+
+本项目让用户在网关发一句自然语言提问：
+
+> "帮我查短链接服务最近 5 分钟为什么大量报错，定位根因"
+
+后端智能体以 **ReAct（Reasoning + Acting）模式**自主工作：
+
+```
+第 1 轮  查 ERROR 日志    → 发现 HikariPool 连接池耗尽、接口 500
+第 2 轮  查 WARN 日志     → 发现 Redis 命令超时、连接池 waiting 持续上涨（更早的线索）
+第 3 轮  查运维知识库     → 检索到标准处置方案
+第 4 轮  输出诊断报告     → 含故障现象 / 根因分析 / 证据链表格 / 处置建议
+```
+
+**这条因果链在代码里没有任何硬编码——是模型自己推出来的。**
+
+实测（真实 DeepSeek 模型）：**4 轮推理、17 秒、3474 字报告**，通过 SSE 流式推送 **2127 个 token 增量**，首字节 **446ms**。
+
+---
+
+## 架构
+
+```
+                        浏览器 / curl
+                             │
+                             ▼
+      ┌──────────────────────────────────────────────┐
+      │  gateway :8080       Spring Cloud Gateway     │
+      │  ① 令牌桶限流 → 429 + Retry-After              │
+      │  ② Token 鉴权（Bearer / ?token=） → 401 JSON   │
+      │  ③ 路由 lb://服务名（Nacos 服务发现）            │
+      │  ④ SSE 流式透传                                │
+      └──────────────────────┬───────────────────────┘
+                             │ /api/agent/**
+                             ▼
+      ┌──────────────────────────────────────────────┐
+      │  agent-core :8081    ReAct Agent 核心          │
+      │                                                │
+      │   ReActAgent ──► ToolRegistry ──► ChatModel    │
+      │        │              │            (DeepSeek)  │
+      │        │      ┌───────┴────────┐               │
+      │        │      ▼                ▼               │
+      │        │  SearchLogsTool  SearchKnowledgeTool  │
+      │        └──────┼────────────────┼──────────────┘
+      │            (Feign)         (Feign)
+      └───────────────┼────────────────┼──────────────┘
+                      ▼                ▼
+            ┌──────────────┐  ┌──────────────┐
+            │ log-service  │  │ rag-service  │
+            │ :8082        │  │ :8083        │
+            │ 日志采集检索  │  │ 知识库检索    │
+            │ (Mock ES)    │  │ (MySQL)      │
+            └──────┬───────┘  └──────────────┘
+                   │ 采集日志
+            ┌──────▼───────────────┐
+            │ 短链接 SpringBoot 单体 │  ← 被监控业务（独立项目）
+            └──────────────────────┘
+```
+
+| 模块 | 端口 | 职责 | 技术要点 |
+|---|---|---|---|
+| **agent-gateway** | 8080 | 统一入口、路由、限流、鉴权、SSE 透传 | Gateway WebFlux、自定义 `GlobalFilter` |
+| **agent-core** | 8081 | 智能体编排、工具注册与执行、报告生成 | Spring AI、手写 ReAct、OpenFeign |
+| **log-service** | 8082 | 采集并检索被监控业务的日志 | Spring MVC、Mock ES（内存合成） |
+| **rag-service** | 8083 | 运维知识库存储与关键词检索 | Spring MVC、JdbcTemplate、MySQL/H2 |
+
+---
+
+## 核心设计（面试重点）
+
+**① 手写 ReAct 循环，而不是用框架的自动工具调用**
+
+框架的 `@Tool` 自动调用会把 Thought/Action/Observation 藏在内部。手写循环换来 **可审计**（每一步都在返回的 `trace` 里）、**可控**（轮次上限、提示词、降级策略）、**可讲**（能一行行解释 Agent 怎么运转）。
+
+**② 工具注册 = Spring 集合注入 + Map 索引**
+
+```java
+public ToolRegistry(List<OpsTool> opsTools) {   // Spring 注入所有工具实现
+    for (OpsTool tool : opsTools) tools.put(tool.name(), tool);
+}
+```
+
+新增能力 = 新增一个 `@Component`，ReAct 主循环**一行都不用改**（开闭原则）。
+
+**③ 工具要为大模型的上下文预算负责**
+
+log-service 返回的完整 JSON 含 `traceId/logger/thread`，10 条日志就能吃掉几千 token。所以工具层会压缩成 `时间 [级别] (线程) 类名 - 正文` 的紧凑文本并截断。**这是 Agent 工程和普通接口开发最大的差别。**
+
+**④ 工具执行失败要变成 Observation，而不是抛异常**
+
+把错误也当成一种"观测结果"回灌给模型，它才有机会自己纠正（换参数、换工具）；直接抛异常，循环就断了。
+
+**⑤ 网关鉴权必须支持 `?token=`**
+
+浏览器的 `EventSource`（SSE）**不能自定义请求头**，只认 `Authorization` 的话前端根本用不了 SSE。
+
+**⑥ 限流用自研令牌桶，并明确知道它的边界**
+
+官方 `RequestRateLimiter` 依赖 Redis。自研零依赖，但**多实例部署时每个实例各限各的，集群下不准**——这个局限我在代码注释和文档里都主动标注了。
+
+---
+
+## 快速开始
+
+### 前置要求
+
+| 依赖 | 版本 | 是否必须 |
+|---|---|---|
+| JDK | 21+（开发用 23） | ✅ 必须 |
+| Maven | 3.6+ | ✅ 必须 |
+| Node.js | 18+ | 可选（仅离线 Mock 大模型需要） |
+| Docker | 任意 | 可选（仅"完整模式"起 Nacos/MySQL 需要） |
+| DeepSeek API Key | — | 可选（不配则用内置 Mock 大模型演示） |
+
+### 方式一：零依赖快速体验（推荐）
+
+不需要 Docker、Nacos、MySQL、甚至不需要 API Key：
+
+```bash
+git clone <repo-url> && cd agent_cloud
+mvn clean package -DskipTests
+
+# Windows：双击 scripts\demo.cmd，或执行
+.\scripts\demo.cmd -Llm mock
+```
+
+脚本会自动构建、启动 4 个服务 + Mock 大模型，并跑完 9 步演示（含完整 ReAct 循环和 SSE 流式输出）。
+
+### 方式二：接入真实大模型
+
+```powershell
+# 1. 配置 Key（Windows PowerShell）
+$env:DEEPSEEK_API_KEY="sk-你的key"
+
+# 2. 跑完整演示（真实多轮推理）
+.\scripts\demo.cmd
+```
+
+> 也可以只启动服务，自己用 curl 调：见下方接口文档。
+> API Key 通过环境变量注入，**不要写进 `application.yml`**（`.gitignore` 已忽略密钥文件）。
+
+### 方式三：完整微服务形态（Nacos 服务发现 + MySQL）
+
+```bash
+# 需要 Docker Desktop
+.\scripts\demo.cmd -Mode full
+```
+
+脚本会启动 Nacos 3.0.3 与 MySQL 8，四个服务走 `lb://` 服务发现。
+> Nacos 控制台被映射到 **8090**（Nacos 3.x 控制台默认 8080，会和网关端口冲突）。
+> 已有原生 Nacos/MySQL 的话，加 `-SkipInfra` 跳过 Docker。
+
+### 演示脚本的其他用法
+
+```powershell
+.\scripts\demo.cmd -Llm skip        # 不调大模型，只看网关鉴权/限流/工具链路
+.\scripts\demo.cmd -KeepRunning     # 演示完不停止服务（方便继续用 IDEA 调试）
+.\scripts\demo.cmd -Stop            # 停止服务
+```
+
+> **Windows 提示**：执行策略默认禁止运行 `.ps1`，用 `demo.cmd` 包装器（内部 `-ExecutionPolicy Bypass`）；
+> 它还会自动 `chcp 65001` 避免中文乱码。细节见 [scripts/demo.ps1](scripts/demo.ps1) 头部注释。
+
+---
+
+## 接口文档
+
+所有接口统一从网关 `http://127.0.0.1:8080` 进入，需要携带 token（默认 `demo-token-123`）：
+
+```bash
+# 请求头方式
+curl -H "Authorization: Bearer demo-token-123" ...
+
+# 查询参数方式（SSE / 浏览器 EventSource 场景必须用这种）
+curl "...?token=demo-token-123"
+```
+
+| 接口 | 方法 | 说明 |
+|---|---|---|
+| `/api/agent/diagnose` | POST | **核心接口**：自然语言提问 → 诊断报告 + 完整推理轨迹 |
+| `/api/agent/diagnose/stream` | POST | 同上，**SSE 流式返回**（边推理边推送） |
+| `/api/agent/tools` | GET | 查看智能体已注册的工具（工具注册表可视化） |
+| `/api/agent/tools/{name}/invoke` | POST | **单独执行工具**（不调用大模型，用于验证 Feign 链路） |
+| `/api/logs/search` | POST | 日志检索（服务名 / 级别 / 关键字 / 时间窗口） |
+| `/api/rag/search` | POST | 知识库检索（故障关键词 → 结构化文档 + 命中片段） |
+
+**调用示例**
+
+```bash
+# 1. 完整的 ReAct 诊断
+curl -X POST http://127.0.0.1:8080/api/agent/diagnose \
+  -H "Authorization: Bearer demo-token-123" \
+  -H "Content-Type: application/json" \
+  -d '{"conversationId":"demo-001","question":"帮我查短链接服务最近5分钟报错，定位根因"}'
+
+# 2. 工具自检（零 token 成本，排查 Agent 问题第一步）
+curl -X POST http://127.0.0.1:8080/api/agent/tools/search_logs/invoke \
+  -H "Authorization: Bearer demo-token-123" \
+  -H "Content-Type: application/json" \
+  -d '{"serviceName":"shortlink-service","level":"WARN","minutes":10,"limit":3}'
+
+# 3. SSE 流式诊断
+curl -N -X POST "http://127.0.0.1:8080/api/agent/diagnose/stream?token=demo-token-123" \
+  -H "Content-Type: application/json" \
+  -d '{"conversationId":"demo-002","question":"短链接服务为什么大量 500？"}'
+```
+
+**SSE 事件格式**
+
+```
+event: start   data: {"conversationId":"...","tools":["search_logs","search_knowledge"]}
+event: token   data: {"thought":"我先查一下最近...     ← 模型原始输出增量（做打字机效果）
+event: step    data: {"step":1,"thought":"...","action":"search_logs","observation":"..."}
+event: done    data: {"status":"FINISHED","answer":"## 一、故障现象...","trace":[...]}
+event: error   data: {"message":"诊断执行失败：..."}
+```
+
+**诊断响应结构**
+
+```json
+{
+  "conversationId": "demo-001",
+  "question": "帮我查短链接服务最近5分钟报错，定位根因",
+  "status": "FINISHED",
+  "answer": "## 一、故障现象 ... ## 四、处理建议",
+  "steps": 4,
+  "elapsedMs": 16820,
+  "trace": [
+    {
+      "step": 1,
+      "thought": "先查看短链接服务最近5分钟的ERROR日志，定位最严重的异常现象",
+      "action": "search_logs",
+      "actionInput": "{\"level\":\"ERROR\",\"minutes\":5}",
+      "observation": "【日志检索结果】命中 14 条 ..."
+    }
+  ]
+}
+```
+
+> `trace` 是本项目的核心价值之一：**结论可审计**——用户能自己判断这个结论站不站得住脚。
+
+---
+
+## 项目结构
+
+```
+agent_cloud/
+├── pom.xml                     父 POM：聚合 + 四件套版本统一管理
+├── gateway/                    8080  API 网关（路由 / 限流 / 鉴权 / SSE 透传）
+│   └── src/main/java/.../gateway/filter/
+│       ├── TokenAuthFilter.java        简易 Token 鉴权
+│       └── RateLimitFilter.java        内存令牌桶限流
+├── agent-core/                 8081  智能体核心
+│   └── src/main/java/.../core/
+│       ├── agent/ReActAgent.java       ★ ReAct 主循环（项目最核心的类）
+│       ├── agent/ToolRegistry.java     工具注册表
+│       ├── agent/OpsTool.java          工具抽象接口（扩展点）
+│       ├── tool/                       两个工具实现
+│       ├── feign/                      Feign 客户端（服务发现远程调用）
+│       ├── memory/ConversationMemory   对话记忆
+│       └── controller/AgentController  4 个对外接口（含 SSE）
+├── log-service/                8082  日志检索（Mock ES，可平替真实 ES）
+├── rag-service/                8083  知识库检索（关键词召回 + 打分 + 片段抽取）
+├── scripts/                          demo.ps1 / demo.cmd 端到端演示脚本
+└── tools/mock-llm/                   离线 Mock 大模型（零成本排练）
+```
+
+---
+
+## 技术栈
+
+| 组件 | 版本 |
+|---|---|
+| Spring Boot | 3.5.6 |
+| Spring Cloud | 2025.0.0 |
+| Spring Cloud Alibaba | 2025.0.0.0 |
+| Spring AI | 1.1.2（`spring-ai-starter-model-openai`） |
+| Nacos | 3.0.3（服务端 + 客户端） |
+| 大模型 | DeepSeek `deepseek-flash`（OpenAI 兼容协议） |
+| 数据库 | MySQL 8（生产路径）/ H2 内存库（演示兜底） |
+| JDK | 编译目标 21 |
+
+> **版本对应关系**（面试高频）：Boot 3.5.x ←→ Cloud 2025.0.0 ←→ SCA 2025.0.0.0 ←→ Spring AI 1.1.x，
+> 四者必须在同一条"代际线"上，跨代际混用基本起不来。
+
+---
+
+## 实测数据
+
+| 指标 | 实测值 |
+|---|---|
+| ReAct 推理轮次 | 4 轮（ERROR 日志 → WARN 日志 → 知识库 → 报告） |
+| 端到端耗时 | 17.0 秒（其中生成 3474 字报告约 13 秒） |
+| 报告篇幅 | 3474 字，含 7 行证据链表格 + 具体日志时间戳 + 知识库文档引用 |
+| 工具调用次数 | 3 次（全部走 Feign 远程调用） |
+| SSE 首字节 TTFB | 446 ms |
+| SSE token 事件数 | 2127 个 / 累计 4431 字符 |
+| 限流（桶容量 10、每秒补 5） | 连续 14 个请求 → 放行 10、429 拒绝 4；间隔 3 秒后恢复放行 10 |
+| 四个服务启动耗时 | 每个 3~4 秒 |
+
+---
+
+## 已知局限与 TODO
+
+**主动列出来，比被面试官问出来好**（每条都对应代码里已预留的扩展点）：
+
+- [ ] **限流是进程内的**，网关多实例部署时放行量会翻倍 → 换 Redis + Lua 或 Sentinel
+- [ ] **对话记忆在 JVM 内存里**，水平扩容后会话会漂移 → 换 Redis（`ConversationMemory` 接口已隔离）
+- [ ] **缺少可观测性**：只有日志，没有 token 消耗 / 工具成功率 / P99 指标 → 接 Micrometer + SkyWalking
+- [ ] **只有 Feign 超时，没有熔断降级** → 接 Resilience4j/Sentinel，下游挂掉时降级成"工具不可用"的 Observation
+- [ ] **知识库用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈 → ES(IK 分词) + 向量混合检索 + Rerank
+- [ ] **没有效果评估体系** → 构造 20~30 个标准故障场景做回归用例集，量化"工具选择正确率 / 根因命中率 / 报告采纳率"
+- [ ] **没有契约测试** → 服务间靠 JSON 字段约定，生产应上 Spring Cloud Contract 或 OpenAPI 生成代码
+
+---
+
+## 踩坑记录（真实，附报错原文）
+
+完整版（9 条）见本地 `docs/面试追问手册.md` 第六章，这里列 3 条最有代表性的：
+
+**1. jar 打出来了但 `java -jar` 报"没有主清单属性"**
+只 `import spring-boot-dependencies` BOM 而不继承 `spring-boot-starter-parent` 时，
+**`repackage` 执行目标不会自动绑定**——它才是把普通 jar 变成可执行 fat jar 的那一步。
+
+**2. 中文占位 API Key 导致 `invalid header value`（只在 SSE 路径暴露）**
+`api-key` 最终作为 HTTP 请求头 `Authorization` 的值发出，而 **HTTP 头不允许非 ASCII 字符**。
+同步接口用的是 RestClient（宽松），流式接口用的是 WebClient（严格），所以这个 Bug 只在流式路径炸，
+排查时极易被误导成"网络问题"。**教训：同一个配置项经过不同底层客户端可能表现不同。**
+
+**3. 推理模型的 `reasoning_content` 吃掉 `max-tokens` 预算**
+`deepseek-flash` 是推理模型，会先输出思考过程，而**推理 token 同样占用 `max-tokens`**。
+用 `max_tokens: 1` 探测时 `content` 是空字符串。ReAct 要求输出严格 JSON，
+预算不够就会被截断 → 解析失败。**所以 `max-tokens` 必须给足（本项目 4096）。**
+
+---
+
+## 文档
+
+面试准备的两篇长文档（`面试讲解稿.md` 五分钟自述稿 + `面试追问手册.md` 60+ 追问答法）
+**只保留在本地 `docs/` 目录，不随仓库发布。**
+
+代码相关的说明全部在本 README 内：架构与数据流见「架构总览」，逐行链路见「核心实现」，选型对照见「技术栈」。
+
+---
+
+## 附：这个项目没有做什么
+
+为了保持"学习演示项目"的简洁性，以下**刻意没有引入**（都已想清楚替代方案）：
+
+Mock ES 而非真 ELK · 关键词检索而非向量库 · 内存记忆而非 Redis ·
+自研令牌桶而非 Sentinel · 无分布式事务（链路全只读）· 无 Seata/RocketMQ/MyBatis。
+
+**"知道自己没做什么、以及为什么不做"，和"做了什么"同样重要。**

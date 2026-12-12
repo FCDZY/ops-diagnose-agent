@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  gateway 模块 —— API 网关（端口 8080）【重构版】
+
+  在原来"路由转发"的基础上新增三件事：
+    1. 简易限流   RateLimitFilter   —— 内存令牌桶，零外部依赖
+    2. 简易鉴权   TokenAuthFilter   —— Authorization: Bearer xxx 或 ?token=xxx
+    3. SSE 透传   —— /api/agent/diagnose/stream 的 text/event-stream 流式响应原样转发
+
+  依赖没有变化，也不需要新增：
+    - 限流是自研的 GlobalFilter，不需要 spring-boot-starter-data-redis-reactive；
+    - 鉴权只是比对字符串，不需要 Spring Security；
+    - SSE 是 WebFlux 原生能力，NettyRoutingFilter 默认就是流式转发。
+  这就是"想清楚要什么再决定引什么依赖"的收益：功能加了一堆，pom 一行没改。
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.aicoding</groupId>
+        <artifactId>agent-cloud</artifactId>
+        <version>1.0.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>agent-gateway</artifactId>
+    <name>agent-gateway</name>
+    <description>API 网关：路由转发 + 令牌桶限流 + Token 鉴权 + SSE 流式透传</description>
+
+    <dependencies>
+        <!--
+          WebFlux 版网关（旧名 spring-cloud-starter-gateway 已废弃）。
+          它基于 Netty + Reactor，天然适合两件事：
+            1) 承接高并发入口流量（异步非阻塞，连接开销小）；
+            2) SSE / WebSocket 这类长连接流式响应（不会像同步 Servlet 那样一个连接占一个线程）。
+        -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-gateway-server-webflux</artifactId>
+        </dependency>
+
+        <!-- lb://服务名 的解析者：从 Nacos 拿实例列表并做负载均衡 -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+
+        <!-- 注册自己 + 拉取下游服务实例列表 -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+
+        <!--
+          【如果要用官方的 Redis 限流器，需要额外加这两个依赖，本项目没用】
+          <dependency>
+              <groupId>org.springframework.boot</groupId>
+              <artifactId>spring-boot-starter-data-redis-reactive</artifactId>
+          </dependency>
+          然后路由里配：
+            filters:
+              - name: RequestRateLimiter
+                args:
+                  redis-rate-limiter.replenishRate: 5
+                  redis-rate-limiter.burstCapacity: 10
+                  key-resolver: "#{@ipKeyResolver}"
+          Redis 方案的优势是"多实例共享同一个计数器"，这是集群下限流准确的前提。
+        -->
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

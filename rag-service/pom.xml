@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  rag-service 模块 —— 运维知识库检索服务（端口 8083）
+
+  职责：把"运维故障处置知识"沉淀成文档库，供 Agent 在诊断时检索。
+  本项目【不使用向量数据库】，用 MySQL 存文档 + 关键词检索，
+  在 rag-service 内部完成 召回 -> 打分 -> 片段抽取 三步，
+  对 agent-core 只暴露一个 /api/rag/search 接口。
+
+  为什么不用向量库（面试一定会被问）：
+    1. 演示项目要保证"clone 下来就能跑"，向量库要多一个中间件 + 一个 Embedding 模型 Key；
+    2. 运维知识库是"强术语"场景（HikariPool、SQLTransientConnectionException、
+       Full GC 这类词几乎不需要语义泛化），关键词检索的准确率并不差；
+    3. 真正的瓶颈是"知识库有没有人维护"，而不是检索算法。
+  升级路径（这也正是要主动讲出来的）：
+    MySQL LIKE 粗召回  ->  ES/全文索引  ->  向量检索(Embedding + 向量库) + 关键词混合检索。
+    本项目已经把"召回层"隔离在 KnowledgeRepository 里，换实现不影响上层和 Feign 契约。
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.aicoding</groupId>
+        <artifactId>agent-cloud</artifactId>
+        <version>1.0.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>rag-service</artifactId>
+    <name>rag-service</name>
+    <description>运维知识库检索服务：MySQL 存文档 + 关键词检索返回文档片段</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!--
+          JDBC + HikariCP 连接池。这里刻意不用 MyBatis / JPA：
+          本服务的持久化操作只有"一条检索 SQL + 一条全量兜底查询"，
+          用 JdbcTemplate 直接写 SQL 更短更透明，也少一层 ORM 魔法。
+          （如果后面知识库要做后台增删改查，再上 MyBatis-Plus 更划算。）
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-jdbc</artifactId>
+        </dependency>
+
+        <!-- MySQL 驱动（版本由 Spring Boot BOM 管理，不用写版本号） -->
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!--
+          H2 内存库：仅用于"本机没装 MySQL 时也能一键演示"，
+          启动时加参数 spring.profiles.active=h2 即可走 MySQL 兼容模式的内存库。
+          生产部署请移除这个依赖。
+        -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- 注册到 Nacos，供 agent-core 用 Feign 按服务名调用 -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

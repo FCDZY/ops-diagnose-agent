@@ -1,0 +1,48 @@
+server:
+  port: 8083
+
+spring:
+  application:
+    # 必须与 agent-core 里 @FeignClient(name = "rag-service") 一致
+    name: rag-service
+
+  cloud:
+    nacos:
+      discovery:
+        server-addr: 127.0.0.1:8848
+        namespace: public
+        group: DEFAULT_GROUP
+        metadata:
+          version: v1
+          desc: 运维知识库检索（MySQL + 关键词检索）
+
+  # ==================== 数据源：MySQL ====================
+  # 建库不用手动执行 SQL：createDatabaseIfNotExist=true 会自动创建 ops_knowledge 库，
+  # 表结构和初始数据由 schema.sql / data.sql 在启动时自动执行（见下面 spring.sql.init）。
+  datasource:
+    url: jdbc:mysql://127.0.0.1:3306/ops_knowledge?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: root
+    password: root
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      # 知识库是"读多写少"的低压场景，连接池给小一点，避免和业务库抢连接
+      maximum-pool-size: 5
+      connection-timeout: 3000
+
+  # ==================== 启动时初始化库表与数据 ====================
+  # mode=always：非嵌入式数据库（MySQL）默认不会执行脚本，必须显式打开。
+  # 脚本位于 src/main/resources/schema.sql 和 data.sql。
+  sql:
+    init:
+      mode: always
+      encoding: UTF-8
+      continue-on-error: false
+
+logging:
+  level:
+    com.aicoding.opsagent.rag: DEBUG
+    # 打开 SQL 日志，能看到每次检索实际执行的 SQL 和参数（联调神器）
+    org.springframework.jdbc.core.JdbcTemplate: DEBUG
+    org.springframework.jdbc.core.StatementCreatorUtils: TRACE
+  pattern:
+    console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"

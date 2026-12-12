@@ -1,0 +1,31 @@
+# ==========================================================================
+# local profile —— 没有 Nacos 时的本地直连调试配置
+#
+# 启用方式：
+#   java -jar agent-gateway-1.0.0.jar --spring.profiles.active=local
+#
+# 作用：把三条路由的 uri 从 lb://服务名 换成写死的 http://127.0.0.1:端口，
+#      同时关掉服务注册，于是网关不依赖 Nacos 也能完整跑通
+#      （路由转发、限流、鉴权、SSE 透传全都能验证）。
+#
+# 注意：这只用于本地排查问题，真实部署一定回到默认的 lb://（服务发现）模式。
+# ==========================================================================
+spring:
+  cloud:
+    nacos:
+      discovery:
+        enabled: false
+
+ops-gateway:
+  upstream:
+    # 这里就是"没有 Nacos 时网关退化成的样子"：一个普通的反向代理。
+    # 对比一下就能讲清楚服务发现的价值：所有实例地址都得手写，扩容要改配置重启。
+    agent-core: http://127.0.0.1:8081
+    log-service: http://127.0.0.1:8082
+    rag-service: http://127.0.0.1:8083
+
+logging:
+  level:
+    org.springframework.cloud.gateway: DEBUG
+    # 打开 Netty 的连接级日志，排查 SSE 是否真的在流式传输时很有用
+    reactor.netty.http.client: INFO

@@ -1,0 +1,30 @@
+# ==========================================================================
+# h2 profile —— 本机没有 MySQL 时的"零依赖演示"配置
+#
+# 启用方式：
+#   java -jar rag-service-1.0.0.jar --spring.profiles.active=h2
+#   或在 IDEA 的 Program arguments 里加 --spring.profiles.active=h2
+#
+# 原理：H2 用 MODE=MySQL 兼容模式跑在内存里，schema.sql / data.sql 原样执行，
+#      因此这份配置文件不需要任何 MySQL 环境，也不会影响上面默认的 MySQL 配置。
+# 真实部署请删掉 h2 依赖和这个文件。
+# ==========================================================================
+spring:
+  datasource:
+    # DB_CLOSE_DELAY=-1：JVM 存活期间数据库不关闭（否则最后一个连接释放后内存库就没了）
+    url: jdbc:h2:mem:ops_knowledge;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+  # H2 控制台：浏览器访问 http://127.0.0.1:8083/h2-console 可以直接看表里的数据
+  # JDBC URL 填上面那串，用户名 sa，密码留空
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+
+  sql:
+    init:
+      mode: always
+      encoding: UTF-8

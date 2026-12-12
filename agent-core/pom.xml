@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  agent-core 模块 —— 智能体核心（端口 8081）
+
+  这个服务是整个项目的主角，四件事：
+    1. 接收自然语言运维提问；
+    2. 用 ReAct 循环驱动大模型：思考 -> 选工具 -> 拿观测结果 -> 再思考；
+    3. 工具通过 OpenFeign 远程调用 log-service / rag-service（服务发现由 Nacos 提供）；
+    4. 循环结束后输出带证据链的诊断报告，并把这一轮的推理轨迹一起返回。
+
+  为什么依赖里既有 openfeign 又有 loadbalancer？
+    @FeignClient(name = "log-service") 这种"用服务名而不是 IP"的写法，
+    背后是 LoadBalancer 去 Nacos 拉实例列表并挑一个，两者必须同时在 classpath 上。
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.aicoding</groupId>
+        <artifactId>agent-cloud</artifactId>
+        <version>1.0.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>agent-core</artifactId>
+    <name>agent-core</name>
+    <description>智能体核心：ReAct 循环 + 工具注册 + Feign 远程调用 + 大模型诊断</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!-- OpenFeign：声明式 HTTP 客户端，工具就是靠它调用 log-service / rag-service -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-openfeign</artifactId>
+        </dependency>
+
+        <!-- 负载均衡器：lb://服务名 的解析者，Feign 按服务名调用必须有它 -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-loadbalancer</artifactId>
+        </dependency>
+
+        <!-- Nacos 服务发现：让 Feign 知道 log-service / rag-service 的实例地址 -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+
+        <!--
+          Spring AI 的 OpenAI 协议实现。DeepSeek 完全兼容 OpenAI 的 /v1/chat/completions，
+          所以把 base-url 指到 https://api.deepseek.com 就能直接用，
+          不需要额外引入任何"DeepSeek 专用"依赖 —— 这是选 OpenAI 兼容协议的好处。
+        -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-openai</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>

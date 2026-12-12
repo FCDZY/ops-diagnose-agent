@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  运维诊断 Agent 微服务系统 —— 父 POM（聚合 + 版本统一管理）
+
+  为什么要有父 POM？
+  1. 聚合（<modules>）：在根目录执行一次 mvn 就能把 4 个微服务一起编译打包。
+  2. 统一版本（<dependencyManagement>）：4 个服务的 Spring Boot / Spring Cloud /
+     Spring Cloud Alibaba / Spring AI 版本必须完全一致，否则 Nacos 客户端、Feign
+     编解码器会出现各种诡异的不兼容问题。放在父 POM 里只写一次，子模块只写
+     groupId + artifactId，不写版本（面试考点：Maven 依赖仲裁 / BOM 导入）。
+  3. 统一编译参数：JDK 版本、编码。
+
+  版本对应关系（这是面试高频问题，务必记住对应表而不是死记版本号）：
+    Spring Boot 3.5.6  ←→  Spring Cloud 2025.0.0
+    Spring Cloud Alibaba 2025.0.0.0  ←→  Spring Boot 3.5.x + Spring Cloud 2025.0.0
+    Spring AI 1.1.2  ←→  Spring Boot 3.5.x
+  四者必须落在同一条"代际线"上，跨代际混用 100% 起不来。
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!--
+      继承 Spring Boot 官方父 POM。它替我们做了三件事（不做的话都得自己写）：
+        1. 管理 spring-boot-dependencies 里的所有版本（所以下面不用再 import 这个 BOM）；
+        2. 给 spring-boot-maven-plugin 绑定 repackage 执行 —— 这一步才把普通 jar 变成
+           "可执行 fat jar"（含 Main-Class 和 BOOT-INF 依赖）。少了它，java -jar 会报
+           "没有主清单属性"，或者启动即 ClassNotFoundException；
+        3. 约定资源过滤、编译插件的默认配置。
+      代价：Spring Cloud / Alibaba / Spring AI 的 BOM 仍要自己 import（见下面 dependencyManagement）。
+    -->
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.5.6</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.aicoding</groupId>
+    <artifactId>agent-cloud</artifactId>
+    <version>1.0.0</version>
+    <!-- 父工程只做聚合和版本管理，不产出可执行 jar，所以 packaging 是 pom -->
+    <packaging>pom</packaging>
+    <name>agent-cloud</name>
+    <description>运维诊断 Agent 微服务系统（Spring Cloud Alibaba + Spring AI + ReAct）</description>
+
+    <!--
+      聚合模块：做完一个模块就把它的 <module> 加进来，
+      这样在根目录执行 mvn clean package 可以一次性构建全部服务。
+    -->
+    <modules>
+        <module>gateway</module>
+        <module>log-service</module>
+        <module>rag-service</module>
+        <module>agent-core</module>
+    </modules>
+
+    <properties>
+        <!--
+          本机只有 JDK 23，而 Spring Boot 3.5 官方支持 JDK 17~24，
+          因此编译目标锁定 21（LTS）：JDK 23 的 javac 以 release=21 编译，
+          产出的字节码在 17/21/23 的 JRE 上都能跑，避免面试官用 JDK 17 跑不起来。
+          如果你的 JDK 是 17，把这两个值改成 17 即可，其他都不用动。
+        -->
+        <java.version>21</java.version>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+
+        <!-- ===== 四件套版本，一处改动全局生效 ===== -->
+        <spring-boot.version>3.5.6</spring-boot.version>
+        <spring-cloud.version>2025.0.0</spring-cloud.version>
+        <spring-cloud-alibaba.version>2025.0.0.0</spring-cloud-alibaba.version>
+        <spring-ai.version>1.1.2</spring-ai.version>
+    </properties>
+
+    <!--
+      dependencyManagement 只"声明版本"，不真正引入依赖。
+      子模块需要哪个就自己 <dependency> 引哪个，只是不用写版本号。
+    -->
+    <dependencyManagement>
+        <dependencies>
+            <!--
+              1. Spring Boot 官方 BOM 已经通过上面的 <parent> 继承进来，这里不用再 import。
+                 若采用"不继承 starter-parent、只 import BOM"的写法，就必须自己给
+                 spring-boot-maven-plugin 配 repackage 执行，否则打不出可执行 jar。
+            -->
+
+            <!--
+              2. Spring Cloud 官方 BOM：网关、OpenFeign、LoadBalancer
+              注意顺序：Maven 的 dependencyManagement 是"先声明者优先"，
+              必须先导入 Spring Cloud 官方 BOM，再导入 Alibaba BOM，
+              这样网关/Feign 的版本以官方为准，避免被 Alibaba BOM 里的传递版本覆盖。
+            -->
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <!-- 3. Spring Cloud Alibaba BOM：Nacos 注册中心/配置中心客户端 -->
+            <dependency>
+                <groupId>com.alibaba.cloud</groupId>
+                <artifactId>spring-cloud-alibaba-dependencies</artifactId>
+                <version>${spring-cloud-alibaba.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <!-- 4. Spring AI BOM：ChatClient、大模型 starter（本项目用 OpenAI 兼容协议接 DeepSeek） -->
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <!--
+      这里不用再写 spring-boot-maven-plugin 的 pluginManagement：
+      spring-boot-starter-parent 已经把它管好了（版本 + repackage 执行），
+      各服务模块只要在 <build><plugins> 里写个空的 <plugin> 声明即可启用，
+      编译产物就是可直接 java -jar 运行的可执行 jar。
+    -->
+</project>

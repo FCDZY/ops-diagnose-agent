@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  log-service 模块 —— 日志检索服务（端口 8082）
+
+  定位：被监控业务（短链接单体项目）的日志采集与检索中心。
+  本演示项目【不引入 Elasticsearch】，用 MockEsLogRepository 模拟 ES 的检索行为，
+  但接口形状、返回结构、耗时统计都按真实日志中台来设计，
+  后续要换成真 ES 只需要替换 Repository 的实现类，Controller 和 Feign 契约完全不用改。
+
+  面试讲解要点（本模块）：
+  1. 日志检索的输入设计：为什么给 Agent 暴露的是 "minutes"（最近 N 分钟）而不是纯时间戳。
+  2. 服务间接口契约：只用 JSON 字段约定解耦，不共享 DTO 类（否则微服务会退化成"分布式单体"）。
+  3. 日志服务是"只读服务"，无状态，可以随意水平扩容（注册到 Nacos 的多个实例）。
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.aicoding</groupId>
+        <artifactId>agent-cloud</artifactId>
+        <version>1.0.0</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>log-service</artifactId>
+    <name>log-service</name>
+    <description>日志检索服务：采集被监控业务日志并提供检索能力（Mock ES）</description>
+
+    <dependencies>
+        <!--
+          Web MVC 栈。日志检索是"一次请求一次同步查询"的模型，
+          用同步阻塞的 MVC 写起来最直观；网关那种高并发入口才需要 WebFlux。
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!-- 注册到 Nacos，agent-core 才能用 Feign 通过服务名找到本服务的实例 -->
+        <dependency>
+            <groupId>com.alibaba.cloud</groupId>
+            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
