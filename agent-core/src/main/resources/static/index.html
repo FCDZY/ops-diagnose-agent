@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>运维诊断 Agent · 演示台</title>
+    <style>
+        :root { --bg:#0f172a; --panel:#1e293b; --line:#334155; --text:#e2e8f0; --muted:#94a3b8;
+                --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#f87171; }
+        * { box-sizing:border-box; }
+        body { margin:0; background:var(--bg); color:var(--text);
+               font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; }
+        header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex;
+                 align-items:baseline; gap:12px; flex-wrap:wrap; }
+        header h1 { font-size:18px; margin:0; }
+        header span { color:var(--muted); font-size:12px; }
+        main { display:grid; grid-template-columns: 1fr 1fr; gap:16px; padding:16px 24px; }
+        @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+        .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+        .card h2 { font-size:14px; margin:0 0 10px; color:var(--accent); font-weight:600; }
+        textarea { width:100%; min-height:84px; resize:vertical; background:#0b1220; color:var(--text);
+                   border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
+        .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+        label { color:var(--muted); font-size:12px; }
+        input[type=text], select { background:#0b1220; color:var(--text); border:1px solid var(--line);
+                                   border-radius:6px; padding:6px 8px; font:inherit; }
+        button { background:var(--accent); color:#06283d; border:0; border-radius:8px;
+                 padding:8px 16px; font-weight:600; cursor:pointer; }
+        button:disabled { opacity:.5; cursor:not-allowed; }
+        button.ghost { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+        .stats { display:grid; grid-template-columns: repeat(4,1fr); gap:8px; }
+        .stat { background:#0b1220; border:1px solid var(--line); border-radius:8px; padding:8px; }
+        .stat .k { color:var(--muted); font-size:11px; }
+        .stat .v { font-size:15px; font-weight:600; word-break:break-all; }
+        #timeline { height:300px; overflow:auto; font:12px/1.7 Consolas,monospace; white-space:pre-wrap; }
+        #answer { min-height:180px; max-height:420px; overflow:auto; white-space:pre-wrap; word-break:break-word; }
+        .event { color:var(--muted); }
+        .event.round { color:var(--accent); }
+        .event.tool-start { color:var(--warn); }
+        .event.tool-end { color:var(--ok); }
+        .event.error { color:var(--err); }
+        .event.done { color:var(--accent); }
+        .status { padding:2px 8px; border-radius:999px; font-size:12px; background:#0b1220;
+                  border:1px solid var(--line); }
+    </style>
+</head>
+<body>
+<header>
+    <h1>运维诊断 Agent</h1>
+    <span>Spring Cloud Alibaba + Spring AI · 双引擎（ReAct / Function Calling）· 零构建演示页</span>
+</header>
+
+<main>
+    <section class="card">
+        <h2>提问</h2>
+        <textarea id="question">短链接服务最近 5 分钟报了什么错？请给出根因分析和处理建议。</textarea>
+        <div class="row">
+            <label>会话 ID</label>
+            <input id="conversationId" type="text" value="web-demo" size="14">
+            <label>引擎</label>
+            <select id="engine">
+                <option value="react">react（手写 ReAct）</option>
+                <option value="fc">fc（原生 Function Calling）</option>
+            </select>
+        </div>
+        <div class="row">
+            <button id="runBtn" onclick="runDiagnose()">开始诊断（流式）</button>
+            <button class="ghost" onclick="resetAll()">清空</button>
+            <button class="ghost" onclick="newConversation()">新会话</button>
+            <span id="statusPill" class="status">待命</span>
+        </div>
+        <p style="color:var(--muted);font-size:12px">
+            请求：<code>POST /api/agent/diagnose/stream?engine=…</code>，页面由 agent-core 静态资源直接提供，
+            走 SSE 流式接收 token / round / tool_start / tool_end / step / done 事件。
+        </p>
+
+        <h2 style="margin-top:16px">时间与用量统计</h2>
+        <div class="stats">
+            <div class="stat"><div class="k">状态</div><div class="v" id="statStatus">—</div></div>
+            <div class="stat"><div class="k">轮次</div><div class="v" id="statSteps">—</div></div>
+            <div class="stat"><div class="k">总耗时</div><div class="v" id="statElapsed">—</div></div>
+            <div class="stat"><div class="k">Token（输入/输出/合计）</div><div class="v" id="statTokens">—</div></div>
+        </div>
+        <div class="row" style="margin-top:8px">
+            <span style="color:var(--muted);font-size:12px">TraceId：<code id="statTraceId">—</code></span>
+        </div>
+    </section>
+
+    <section class="card">
+        <h2>推理时间线</h2>
+        <div id="timeline"></div>
+    </section>
+
+    <section class="card" style="grid-column: 1 / -1">
+        <h2>诊断报告</h2>
+        <div id="answer"></div>
+    </section>
+</main>
+
+<script>
+    const $ = id => document.getElementById(id);
+
+    function resetAll() {
+        $('timeline').innerHTML = '';
+        $('answer').textContent = '';
+        $('statStatus').textContent = '—';
+        $('statSteps').textContent = '—';
+        $('statElapsed').textContent = '—';
+        $('statTokens').textContent = '—';
+        $('statTraceId').textContent = '—';
+    }
+
+    function newConversation() {
+        $('conversationId').value = 'web-' + Date.now();
+        resetAll();
+    }
+
+    function addEvent(text, cls) {
+        const div = document.createElement('div');
+        div.className = 'event ' + (cls || '');
+        div.textContent = text;
+        $('timeline').appendChild(div);
+        $('timeline').scrollTop = $('timeline').scrollHeight;
+    }
+
+    function shorten(text, max) {
+        const s = (text == null ? '' : String(text));
+        return s.length <= max ? s : s.slice(0, max) + '…';
+    }
+
+    async function runDiagnose() {
+        const question = $('question').value.trim();
+        if (!question) { alert('请输入问题'); return; }
+        const engine = $('engine').value;
+        const conversationId = $('conversationId').value.trim();
+
+        resetAll();
+        $('runBtn').disabled = true;
+        $('statusPill').textContent = '诊断中…';
+        let finalAnswer = '';
+        let tokenText = '';
+
+        try {
+            const resp = await fetch('/api/agent/diagnose/stream?engine=' + encodeURIComponent(engine), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ conversationId, question })
+            });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let buffer = '';
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                let idx;
+                while ((idx = buffer.indexOf('\n\n')) >= 0) {
+                    const block = buffer.slice(0, idx);
+                    buffer = buffer.slice(idx + 2);
+                    handleBlock(block);
+                }
+            }
+        } catch (e) {
+            addEvent('请求失败：' + e.message, 'error');
+            $('statusPill').textContent = '失败';
+        } finally {
+            $('runBtn').disabled = false;
+        }
+
+        function handleBlock(block) {
+            let eventName = 'message';
+            const dataLines = [];
+            for (const line of block.split('\n')) {
+                if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+            }
+            const data = dataLines.join('\n');
+
+            if (eventName === 'start') {
+                try {
+                    const obj = JSON.parse(data);
+                    $('statTraceId').textContent = obj.traceId || '—';
+                    addEvent('[start] 工具：' + (obj.tools || []).join(', '), '');
+                } catch (e) { addEvent('[start] ' + data, ''); }
+            } else if (eventName === 'round') {
+                try {
+                    const obj = JSON.parse(data);
+                    addEvent('[round ' + obj.round + '] 大模型思考 ' + obj.llmMs + ' ms', 'round');
+                } catch (e) { addEvent('[round] ' + data, 'round'); }
+            } else if (eventName === 'token') {
+                tokenText += data;
+                $('answer').textContent = tokenText;
+                $('answer').scrollTop = $('answer').scrollHeight;
+            } else if (eventName === 'tool_start') {
+                try {
+                    const obj = JSON.parse(data);
+                    addEvent('[tool_start] ' + obj.tool + ' 入参 ' + shorten(obj.input, 120), 'tool-start');
+                } catch (e) { addEvent('[tool_start] ' + data, 'tool-start'); }
+            } else if (eventName === 'tool_end') {
+                try {
+                    const obj = JSON.parse(data);
+                    addEvent('[tool_end] ' + obj.tool + ' ' + (obj.success ? '成功' : '失败')
+                        + '，工具耗时 ' + obj.costMs + ' ms', 'tool-end');
+                } catch (e) { addEvent('[tool_end] ' + data, 'tool-end'); }
+            } else if (eventName === 'step') {
+                try {
+                    const obj = JSON.parse(data);
+                    addEvent('[step ' + obj.step + '] action=' + (obj.action || '-')
+                        + ' | llmMs=' + obj.llmMs + ' toolMs=' + obj.toolMs
+                        + ' | thought=' + shorten(obj.thought, 80), '');
+                } catch (e) { addEvent('[step] ' + data, ''); }
+            } else if (eventName === 'done') {
+                try {
+                    const obj = JSON.parse(data);
+                    finalAnswer = obj.answer || tokenText;
+                    $('answer').textContent = finalAnswer;
+                    $('statStatus').textContent = obj.status || '—';
+                    $('statSteps').textContent = obj.steps;
+                    $('statElapsed').textContent = obj.elapsedMs + ' ms';
+                    const u = obj.usage || {};
+                    $('statTokens').textContent = (u.promptTokens ?? '-') + ' / '
+                        + (u.completionTokens ?? '-') + ' / ' + (u.totalTokens ?? '-');
+                    $('statTraceId').textContent = obj.traceId || $('statTraceId').textContent;
+                    $('statusPill').textContent = obj.status || '完成';
+                    addEvent('[done] status=' + obj.status + '，steps=' + obj.steps
+                        + '，elapsedMs=' + obj.elapsedMs, 'done');
+                    if (Array.isArray(obj.toolInvocations)) {
+                        obj.toolInvocations.forEach(t =>
+                            addEvent('  工具调用：' + t.name + ' costMs=' + t.costMs + ' success=' + t.success, ''));
+                    }
+                } catch (e) { addEvent('[done] ' + data, 'done'); }
+            } else if (eventName === 'error') {
+                try {
+                    const obj = JSON.parse(data);
+                    addEvent('[error] ' + obj.message, 'error');
+                    $('statusPill').textContent = '错误';
+                } catch (e) { addEvent('[error] ' + data, 'error'); }
+            }
+        }
+    }
+</script>
+</body>
+</html>

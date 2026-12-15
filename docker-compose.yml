@@ -1,0 +1,54 @@
+# =====================================================================
+# 运维诊断 Agent —— 一键基础设施（Nacos 3.x + MySQL 8 + Redis Stack）
+#
+# 用途：新机器复现完整环境。本机已有 Nacos/MySQL/Redis 的话不需要用本文件。
+# 用法：docker compose up -d
+# 说明：
+#   1. Nacos 3.x 默认开启鉴权，账号密码为 nacos / nacos；控制台映射到宿主机 8088，
+#      避免和 gateway 的 8080 端口冲突（容器内控制台仍是 8080）。
+#   2. MySQL 库名固定为 ops_knowledge（rag-service 的 JDBC URL 会自动建库）。
+#   3. Redis Stack 带 RediSearch 模块，rag-service 的向量索引依赖它。
+#   4. 本文件作为模板提供，未在开发机 Docker 上实测（开发机没有 Docker），
+#      首次使用时请观察 `docker compose ps` 与容器日志。
+# =====================================================================
+services:
+  nacos:
+    image: nacos/nacos-server:v3.2.4
+    container_name: ops-nacos
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "true"
+      NACOS_AUTH_TOKEN: "SecretKey012345678901234567890123456789012345678901234567890123456789"
+      NACOS_AUTH_IDENTITY_KEY: serverIdentity
+      NACOS_AUTH_IDENTITY_VALUE: security
+    ports:
+      - "8848:8848"
+      - "9848:9848"
+      - "9849:9849"
+      - "8088:8080"
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.0
+    container_name: ops-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: ops_knowledge
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    restart: unless-stopped
+
+  redis:
+    image: redis/redis-stack-server:7.4.0-v8
+    container_name: ops-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+  redis-data:

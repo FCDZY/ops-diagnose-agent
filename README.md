@@ -184,6 +184,23 @@ $env:DEEPSEEK_API_KEY="sk-你的key"
 > **Windows 提示**：执行策略默认禁止运行 `.ps1`，用 `demo.cmd` 包装器（内部 `-ExecutionPolicy Bypass`）；
 > 它还会自动 `chcp 65001` 避免中文乱码。细节见 [scripts/demo.ps1](scripts/demo.ps1) 头部注释。
 
+### 方式四：Docker Compose 一键基础设施（可选）
+
+仓库根目录提供 `docker-compose.yml` 模板，一条命令拉起 Nacos 3.2.4 + MySQL 8 + Redis Stack：
+
+```bash
+docker compose up -d
+```
+
+| 组件 | 端口 | 说明 |
+|---|---|---|
+| Nacos | 8848 / 9848 / 9849，控制台 8088 | 3.x 默认鉴权，账号密码 `nacos / nacos`；控制台映射到 8088，避免和网关 8080 冲突 |
+| MySQL | 3306 | 库名 `ops_knowledge`（rag-service 会自动建库），root 密码取 `.env` 的 `MYSQL_ROOT_PASSWORD`，默认 `root` |
+| Redis Stack | 6379 | 带 RediSearch 模块，供 rag-service 的向量索引使用 |
+
+> 模板未在开发机 Docker 上实测（开发机没装 Docker），首次使用请先用 `docker compose ps` 和容器日志确认；已有原生 Nacos/MySQL/Redis 时不需要它。
+> 复制 `.env.example` 为 `.env` 后可改密码，`.env` 已被 `.gitignore` 忽略。
+
 ---
 
 ## 接口文档
@@ -302,6 +319,13 @@ event: error      data: {"message":"诊断执行失败：..."}
 - SSE 额外推送 `round` / `tool_start` / `tool_end` 事件，`done` 事件内含完整结构化结果；
 - `eval/run-eval.ps1` 会自动统计平均 Token、平均 LLM 耗时、平均工具耗时（FC 并行工具按 step 去重 LLM 耗时）。
 
+## 演示页、OpenAPI 与健康检查
+
+- **零构建演示页**：agent-core 直接托管静态页面，启动后访问 `http://127.0.0.1:8081/`——输入问题、切换 `react / fc` 引擎，实时看到 token 流式输出、`round / tool_start / tool_end / step` 时间线和最终统计（状态 / 轮次 / 总耗时 / Token / TraceId）。页面直连 agent-core（8081），不走网关，方便本地演示。
+- **OpenAPI / Swagger UI**：agent-core / log-service / rag-service 均引入 `springdoc-openapi-starter-webmvc-ui`（2.8.13），分别访问 `http://127.0.0.1:8081/swagger-ui.html`、`8082`、`8083`；OpenAPI JSON 在 `/v3/api-docs`。网关只代理 `/api/**`，所以 Swagger 直接走服务端口。
+- **Actuator 健康检查**：四个服务均暴露 `/actuator/health`（`health,info,metrics`），网关 `/actuator/health` 走白名单无需 token；`/actuator/metrics` 需要 token。
+- **分布式 traceId**：所有服务接受/生成请求头 `X-Trace-Id`，写入 MDC 并出现在日志 `%X{traceId:-}` 以及 `DiagnoseResponse.traceId` / SSE `start` 事件；Feign 调用通过 `FeignTraceConfig` 透传给下游。
+
 ---
 
 ## 项目结构
@@ -309,10 +333,16 @@ event: error      data: {"message":"诊断执行失败：..."}
 ```
 agent_cloud/
 ├── pom.xml                     父 POM：聚合 + 四件套版本统一管理
+├── docker-compose.yml          Nacos / MySQL / Redis Stack 一键基础设施模板
+├── .env.example                compose 与环境变量示例（复制为 .env）
+├── knowledge/                  Markdown 运维手册（启动时自动导入 rag-service）
+├── eval/                       20 题评测集、run-eval.ps1、各次评测报告
 ├── gateway/                    8080  API 网关（路由 / 限流 / 鉴权 / SSE 透传）
 │   └── src/main/java/.../gateway/filter/
 │       ├── TokenAuthFilter.java        简易 Token 鉴权
-│       └── RateLimitFilter.java        内存令牌桶限流
+│       ├── RateLimitFilter.java        内存令牌桶限流
+│       └── TraceIdFilter.java          分布式 traceId 写入/透传
+│   └── src/test/.../GatewayFiltersTest 鉴权 + 限流单元测试
 ├── agent-core/                 8081  智能体核心
 │   └── src/main/java/.../core/
 │       ├── agent/ReActAgent.java       ★ ReAct 主循环（项目最核心的类）
@@ -321,12 +351,17 @@ agent_cloud/
 │       ├── agent/ToolRegistry.java     工具注册表
 │       ├── agent/OpsTool.java          工具抽象接口（扩展点）
 │       ├── agent/OpsToolCallback.java  工具适配为 Spring AI ToolCallback
+│       ├── agent/UsageCounter.java      Token 用量统计
 │       ├── tool/                       两个工具实现
 │       ├── feign/                      Feign 客户端（服务发现远程调用）
 │       ├── memory/ConversationMemory   对话记忆
 │       └── controller/AgentController  4 个对外接口（含 SSE）
-├── log-service/                8082  日志检索（Mock ES，可平替真实 ES）
-├── rag-service/                8083  知识库检索（keyword / vector / hybrid 三模式）
+│   ├── src/main/resources/static/index.html   零构建 SSE 演示页
+│   └── src/test/java/.../      单元测试（ToolRegistry / ReActAgent / ConversationMemory）
+├── log-service/                8082  日志检索（mock / file 两种来源）
+│   └── src/test/java/.../      FileLogRepositoryTest
+├── rag-service/                8083  知识库检索（keyword / vector / hybrid 三模式 + Markdown 导入）
+│   └── src/test/java/.../      KnowledgeSearchServiceTest
 ├── scripts/                          demo.ps1 / demo.cmd 端到端演示脚本
 └── tools/mock-llm/                   离线 Mock 大模型（零成本排练）
 ```
@@ -374,6 +409,25 @@ agent_cloud/
 
 ---
 
+## 自动化测试
+
+不需要 Nacos / MySQL / LLM API Key，全部用假实现或内存数据：
+
+```bash
+mvn -B test
+```
+
+共 23 个单元测试：agent-core 12（ToolRegistry 5 / ReActAgent 4 / ConversationMemory 3）、gateway 5、log-service 3、rag-service 3。
+覆盖点：
+
+- `ReActAgentTest`：假 ChatModel 驱动完整 ReAct 循环（工具调用 → 最终结论、max-steps=1 强制收敛、非法 JSON 降级、未知工具错误 Observation）；
+- `ToolRegistryTest`：注册 / 执行 / 耗时 / 异常转 Observation / 重复工具名 fail-fast / 适配为 ToolCallback；
+- `GatewayFiltersTest`：401、Bearer、`?token=`、OPTIONS 与白名单、令牌桶 burst 后 429 + Retry-After；
+- `FileLogRepositoryTest`：主行 + 续行堆栈 + traceId 解析、关键词大小写无关、服务过滤、文件缺失；
+- `KnowledgeSearchServiceTest`：keyword 打分排序、Redis 文档优先、空查询返回提示。
+
+---
+
 ## 已知局限与 TODO
 
 **主动列出来，比被面试官问出来好**（每条都对应代码里已预留的扩展点）：
@@ -384,7 +438,7 @@ agent_cloud/
 - [ ] **没有熔断/重试退避**：Feign 工具异常已实测会转成错误 Observation 回灌（超时 15.06s / 连接拒绝 0.02s，日志挂掉时 5 轮 23.4s 仍 FINISHED），但缺 Resilience4j/Sentinel 熔断与退避，模型会重复调用消耗轮次 → 见 `eval/boundary-test.md`
 - [ ] **关键词召回用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈（已加向量 + 混合检索，仍缺 Rerank / ES）
 - [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟/平均 Token/平均 LLM 耗时/平均工具耗时），支持三模式 + react/fc 双引擎对照 + 失败边界实验（`eval/boundary-test.md`）→ 待补：真实 ELK 数据
-- [ ] **没有契约测试** → 服务间靠 JSON 字段约定，生产应上 Spring Cloud Contract 或 OpenAPI 生成代码
+- [ ] **没有契约测试** → 服务间靠 JSON 字段约定，已提供 OpenAPI 文档（springdoc），生产应上 Spring Cloud Contract 或 OpenAPI 生成代码
 
 ---
 

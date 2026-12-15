@@ -59,6 +59,13 @@
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
 
+        <!-- 单元测试：JUnit 5 + AssertJ + MockServerWebExchange，仅 test scope -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
         <!--
           【如果要用官方的 Redis 限流器，需要额外加这两个依赖，本项目没用】
           <dependency>
