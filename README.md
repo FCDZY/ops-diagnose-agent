@@ -208,6 +208,13 @@ curl "...?token=demo-token-123"
 | `/api/logs/search` | POST | 日志检索（服务名 / 级别 / 关键字 / 时间窗口） |
 | `/api/rag/search` | POST | 知识库三模式检索：`query` + `mode=keyword\|vector\|hybrid` → 结构化文档 + 命中片段 |
 | `/api/rag/reindex` | POST | 重建向量索引（启动时自动建一次，也可手动触发） |
+| `/api/rag/documents` | POST | 单篇导入/更新知识库文档（Markdown 约定格式，落库后自动重建向量索引） |
+| `/api/rag/import` | POST | 扫描 `knowledge/` 目录批量导入 Markdown 运维手册（启动时也会自动执行一次） |
+
+**数据源（默认可直接跑，也支持真实数据）**
+
+- 日志：`log-service` 支持 `LOG_SOURCE=mock`（内存模板合成，默认）和 `LOG_SOURCE=file`（读取被监控短链接项目的真实日志文件 `SHORTLINK_LOG_FILE`，默认 `../short-link/logs/shortlink.log`）；被监控项目的 `logging.file.name` 已配置为 `logs/shortlink.log`，行格式与本项目解析器对齐。
+- 知识库：`rag-service` 启动时自动执行 `schema.sql/data.sql`（6 篇种子文档），并可从 `knowledge/` 目录导入 Markdown 运维手册（`# 标题` + `分类:` + `关键词:` + `## 现象/根因/处置`），支持 `POST /api/rag/documents` 单篇导入与 `POST /api/rag/import` 目录导入，导入后自动重建向量索引。
 
 **调用示例**
 
@@ -245,11 +252,14 @@ curl -X POST "http://127.0.0.1:8080/api/rag/search" \
 **SSE 事件格式**
 
 ```
-event: start   data: {"conversationId":"...","tools":["search_logs","search_knowledge"]}
-event: token   data: {"thought":"我先查一下最近...     ← 模型原始输出增量（做打字机效果）
-event: step    data: {"step":1,"thought":"...","action":"search_logs","observation":"..."}
-event: done    data: {"status":"FINISHED","answer":"## 一、故障现象...","trace":[...]}
-event: error   data: {"message":"诊断执行失败：..."}
+event: start      data: {"conversationId":"...","tools":["search_logs","search_knowledge"]}
+event: round      data: {"round":1,"llmMs":3210}
+event: token      data: 我先查一下最近...          ← 模型原始输出增量（做打字机效果）
+event: step       data: {"step":1,"thought":"...","action":"search_logs","observation":"...","llmMs":3210,"toolMs":12,"toolSuccess":true}
+event: tool_start data: {"round":1,"tool":"search_logs","input":"{...}"}
+event: tool_end   data: {"round":1,"tool":"search_logs","costMs":12,"success":true}
+event: done       data: {"engine":"react","status":"FINISHED","answer":"## 一、故障现象...","usage":{...},"toolInvocations":[...],"trace":[...]}
+event: error      data: {"message":"诊断执行失败：..."}
 ```
 
 **诊断响应结构**
@@ -258,23 +268,39 @@ event: error   data: {"message":"诊断执行失败：..."}
 {
   "conversationId": "demo-001",
   "question": "帮我查短链接服务最近5分钟报错，定位根因",
+  "engine": "react",
   "status": "FINISHED",
   "answer": "## 一、故障现象 ... ## 四、处理建议",
   "steps": 4,
   "elapsedMs": 16820,
+  "usage": { "promptTokens": 8821, "completionTokens": 2878, "totalTokens": 11699 },
+  "toolInvocations": [
+    { "name": "search_logs", "costMs": 222, "success": true }
+  ],
   "trace": [
     {
       "step": 1,
       "thought": "先查看短链接服务最近5分钟的ERROR日志，定位最严重的异常现象",
       "action": "search_logs",
       "actionInput": "{\"level\":\"ERROR\",\"minutes\":5}",
-      "observation": "【日志检索结果】命中 14 条 ..."
+      "observation": "【日志检索结果】命中 14 条 ...",
+      "llmMs": 531,
+      "toolMs": 222,
+      "toolSuccess": true
     }
   ]
 }
 ```
 
 > `trace` 是本项目的核心价值之一：**结论可审计**——用户能自己判断这个结论站不站得住脚。
+
+**时间统计与结构化结果**
+
+- 每个 `ReActStep` 带 `llmMs`（本轮大模型耗时）、`toolMs`（工具执行耗时）、`toolSuccess`；工具调用汇总在 `toolInvocations`；
+- `usage` 汇总整个请求的 prompt/completion/total tokens（流式时按每次 LLM 调用的最后一个非空 usage chunk 累计）；
+- `engine` 标明本次由 `react` 还是 `fc` 引擎执行；
+- SSE 额外推送 `round` / `tool_start` / `tool_end` 事件，`done` 事件内含完整结构化结果；
+- `eval/run-eval.ps1` 会自动统计平均 Token、平均 LLM 耗时、平均工具耗时（FC 并行工具按 step 去重 LLM 耗时）。
 
 ---
 
@@ -354,10 +380,10 @@ agent_cloud/
 
 - [ ] **限流是进程内的**，网关多实例部署时放行量会翻倍 → 换 Redis + Lua 或 Sentinel
 - [ ] **对话记忆在 JVM 内存里**，水平扩容后会话会漂移 → 换 Redis（`ConversationMemory` 接口已隔离）
-- [ ] **缺少可观测性**：只有日志，没有 token 消耗 / 工具成功率 / P99 指标 → 接 Micrometer + SkyWalking
+- [~] **可观测性**：已有每步 LLM/工具耗时（`trace.llmMs/toolMs`）与 token 用量（`usage`，eval 汇总 `avgTokens/avgLlmMs/avgToolMs`）；还没有 Micrometer 指标、分布式 traceId、SkyWalking → 下一步接 Actuator + Micrometer/SkyWalking
 - [ ] **没有熔断/重试退避**：Feign 工具异常已实测会转成错误 Observation 回灌（超时 15.06s / 连接拒绝 0.02s，日志挂掉时 5 轮 23.4s 仍 FINISHED），但缺 Resilience4j/Sentinel 熔断与退避，模型会重复调用消耗轮次 → 见 `eval/boundary-test.md`
 - [ ] **关键词召回用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈（已加向量 + 混合检索，仍缺 Rerank / ES）
-- [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟），支持三模式 + react/fc 双引擎对照 + 失败边界实验（`eval/boundary-test.md`）→ 待补：真实 ELK 数据、token 成本统计
+- [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟/平均 Token/平均 LLM 耗时/平均工具耗时），支持三模式 + react/fc 双引擎对照 + 失败边界实验（`eval/boundary-test.md`）→ 待补：真实 ELK 数据
 - [ ] **没有契约测试** → 服务间靠 JSON 字段约定，生产应上 Spring Cloud Contract 或 OpenAPI 生成代码
 
 ---

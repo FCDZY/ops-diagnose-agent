@@ -11,19 +11,25 @@ import java.util.List;
  *
  * @param conversationId 会话 ID（回显，方便调用方下一次带上）
  * @param question       原始问题
+ * @param engine         实际使用的诊断引擎（react / fc）
  * @param status         结束状态：FINISHED（模型自行收敛）/ MAX_STEPS_REACHED（轮次用尽后强制收敛）
  * @param answer         最终诊断报告（Markdown）
  * @param steps          实际执行的 ReAct 轮次
  * @param elapsedMs      总耗时（含所有大模型调用与工具远程调用的时间）
+ * @param usage          大模型 token 用量统计
+ * @param toolInvocations 每次工具调用的耗时与成败
  * @param trace          每一步的 Thought / Action / Observation
  */
 public record DiagnoseResponse(
         String conversationId,
         String question,
+        String engine,
         String status,
         String answer,
         int steps,
         long elapsedMs,
+        TokenUsage usage,
+        List<ToolInvocation> toolInvocations,
         List<ReActStep> trace
 ) {
 }

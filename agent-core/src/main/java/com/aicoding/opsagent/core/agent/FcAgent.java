@@ -2,6 +2,8 @@ package com.aicoding.opsagent.core.agent;
 
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.dto.ReActStep;
+import com.aicoding.opsagent.core.dto.TokenUsage;
+import com.aicoding.opsagent.core.dto.ToolInvocation;
 import com.aicoding.opsagent.core.memory.ConversationMemory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -113,6 +115,8 @@ public class FcAgent implements DiagnosisEngine {
     public DiagnoseResponse diagnose(String conversationId, String question) {
         long begin = System.currentTimeMillis();
         List<ReActStep> trace = new ArrayList<>();
+        List<ToolInvocation> toolInvocations = new ArrayList<>();
+        UsageCounter usage = new UsageCounter();
 
         // ---------- 组装初始消息（与 ReAct 引擎完全相同的记忆/问题拼法）----------
         List<Message> messages = new ArrayList<>();
@@ -125,7 +129,10 @@ public class FcAgent implements DiagnosisEngine {
         for (int step = 1; step <= maxSteps; step++) {
             log.info("===== FC 第 {}/{} 轮，开始调用大模型 =====", step, maxSteps);
 
+            long llmBegin = System.nanoTime();
             ChatResponse response = chatModel.call(new Prompt(messages, toolsOptions));
+            long llmMs = elapsedMs(llmBegin);
+            usage.add(response);
             AssistantMessage assistant = response.getResult().getOutput();
             String text = assistant.getText();
             List<AssistantMessage.ToolCall> toolCalls = assistant.getToolCalls();
@@ -134,9 +141,10 @@ public class FcAgent implements DiagnosisEngine {
             if (toolCalls == null || toolCalls.isEmpty()) {
                 log.info("第 {} 轮 模型直接输出最终诊断报告，循环结束", step);
                 String answer = text == null ? "" : text;
-                trace.add(new ReActStep(step, null, null, null, FINAL_STEP_OBSERVATION));
+                trace.add(new ReActStep(step, null, null, null, FINAL_STEP_OBSERVATION, llmMs, 0L, true));
                 conversationMemory.append(conversationId, question, answer);
-                return buildResponse(conversationId, question, STATUS_FINISHED, answer, step, begin, trace);
+                return buildResponse(conversationId, question, STATUS_FINISHED, answer, step, begin,
+                        trace, usage, toolInvocations);
             }
 
             // ---- 情况 2：模型请求调用工具（一次可能并行多个）----
@@ -149,8 +157,11 @@ public class FcAgent implements DiagnosisEngine {
                         step, toolCall.name(), toolCall.arguments());
                 // 工具执行失败也会得到一句错误文本 Observation，不会打断循环，
                 // 模型看到后可以自己换参数或换工具重试
-                String observation = toolRegistry.execute(toolCall.name(), toolCall.arguments());
-                trace.add(new ReActStep(step, text, toolCall.name(), toolCall.arguments(), observation));
+                ToolExecution execution = toolRegistry.executeWithStats(toolCall.name(), toolCall.arguments());
+                String observation = execution.observation();
+                trace.add(new ReActStep(step, text, toolCall.name(), toolCall.arguments(), observation,
+                        llmMs, execution.costMs(), execution.success()));
+                toolInvocations.add(new ToolInvocation(toolCall.name(), execution.costMs(), execution.success()));
                 toolResponses.add(new ToolResponseMessage.ToolResponse(
                         toolCall.id(), toolCall.name(), observation));
             }
@@ -160,7 +171,7 @@ public class FcAgent implements DiagnosisEngine {
 
         // ---------- 轮次用尽仍未收敛：强制收尾，保证接口永远有结果返回 ----------
         log.warn("已达最大轮次 {}，强制模型给出结论", maxSteps);
-        return forceFinalAnswer(conversationId, question, messages, trace, begin, null);
+        return forceFinalAnswer(conversationId, question, messages, trace, begin, null, usage, toolInvocations);
     }
 
     // ==================== 流式版 ====================
@@ -177,6 +188,8 @@ public class FcAgent implements DiagnosisEngine {
     public DiagnoseResponse diagnoseStream(String conversationId, String question, AgentEventSink sink) {
         long begin = System.currentTimeMillis();
         List<ReActStep> trace = new ArrayList<>();
+        List<ToolInvocation> toolInvocations = new ArrayList<>();
+        UsageCounter usage = new UsageCounter();
 
         List<Message> messages = new ArrayList<>();
         messages.add(new SystemMessage(buildSystemPrompt()));
@@ -193,19 +206,24 @@ public class FcAgent implements DiagnosisEngine {
                 }
                 log.info("===== FC 流式 第 {}/{} 轮 =====", step, maxSteps);
 
-                AssistantMessage assistant = streamAssistant(messages, toolsOptions, sink);
+                long llmBegin = System.nanoTime();
+                ChatResponse full = streamAssistant(messages, toolsOptions, sink, usage);
+                long llmMs = elapsedMs(llmBegin);
+                sink.onRound(step, llmMs);
+                AssistantMessage assistant = full.getResult().getOutput();
                 String text = assistant.getText();
                 List<AssistantMessage.ToolCall> toolCalls = assistant.getToolCalls();
 
                 // ---- 情况 1：模型直接给出最终报告 ----
                 if (toolCalls == null || toolCalls.isEmpty()) {
                     String answer = text == null ? "" : text;
-                    ReActStep stepRecord = new ReActStep(step, null, null, null, FINAL_STEP_OBSERVATION);
+                    ReActStep stepRecord = new ReActStep(step, null, null, null, FINAL_STEP_OBSERVATION,
+                            llmMs, 0L, true);
                     trace.add(stepRecord);
                     sink.onStep(stepRecord);
                     conversationMemory.append(conversationId, question, answer);
                     DiagnoseResponse response = buildResponse(conversationId, question, STATUS_FINISHED,
-                            answer, step, begin, trace);
+                            answer, step, begin, trace, usage, toolInvocations);
                     sink.onDone(response);
                     return response;
                 }
@@ -218,20 +236,27 @@ public class FcAgent implements DiagnosisEngine {
                         log.info("客户端已断开，停止执行剩余工具调用");
                         return null;
                     }
-                    String observation = toolRegistry.execute(toolCall.name(), toolCall.arguments());
+                    sink.onToolStart(step, toolCall.name(), toolCall.arguments());
+                    ToolExecution execution = toolRegistry.executeWithStats(toolCall.name(), toolCall.arguments());
+                    ToolInvocation invocation = new ToolInvocation(toolCall.name(),
+                            execution.costMs(), execution.success());
+                    toolInvocations.add(invocation);
+                    sink.onToolEnd(step, invocation);
                     ReActStep stepRecord = new ReActStep(step, text, toolCall.name(),
-                            toolCall.arguments(), observation);
+                            toolCall.arguments(), execution.observation(),
+                            llmMs, execution.costMs(), execution.success());
                     trace.add(stepRecord);
                     sink.onStep(stepRecord);
                     toolResponses.add(new ToolResponseMessage.ToolResponse(
-                            toolCall.id(), toolCall.name(), observation));
+                            toolCall.id(), toolCall.name(), execution.observation()));
                 }
                 messages.add(ToolResponseMessage.builder().responses(toolResponses).build());
             }
 
             // ---- 轮次用尽：流式强制收尾 ----
             log.warn("已达最大轮次 {}，流式强制模型给出结论", maxSteps);
-            return forceFinalAnswer(conversationId, question, messages, trace, begin, sink);
+            return forceFinalAnswer(conversationId, question, messages, trace, begin, sink,
+                    usage, toolInvocations);
 
         } catch (Exception e) {
             if (e instanceof CancellationException) {
@@ -252,12 +277,14 @@ public class FcAgent implements DiagnosisEngine {
      * <p>注意 {@link MessageAggregator#aggregate} 的用法：返回的 Flux 仍然是原来的分片流，
      * 只是多挂了回调；流结束时回调把聚合好的 {@link ChatResponse} 塞进 {@code aggregated}。
      */
-    private AssistantMessage streamAssistant(List<Message> messages, ChatOptions options, AgentEventSink sink) {
+    private ChatResponse streamAssistant(List<Message> messages, ChatOptions options, AgentEventSink sink,
+                                        UsageCounter usage) {
         Prompt prompt = (options == null) ? new Prompt(messages) : new Prompt(messages, options);
         Flux<ChatResponse> flux = chatModel.stream(prompt);
 
         AtomicReference<ChatResponse> aggregated = new AtomicReference<>();
         Flux<ChatResponse> stream = new MessageAggregator().aggregate(flux, aggregated::set);
+        TokenUsage lastUsage = TokenUsage.ZERO;
 
         for (ChatResponse chunk : stream.toIterable()) {
             if (sink.isCancelled()) {
@@ -270,13 +297,20 @@ public class FcAgent implements DiagnosisEngine {
             if (delta != null && !delta.isEmpty()) {
                 sink.onToken(delta);
             }
+            if (chunk.getMetadata() != null) {
+                TokenUsage chunkUsage = TokenUsage.from(chunk.getMetadata().getUsage());
+                if (chunkUsage.totalTokens() > 0) {
+                    lastUsage = chunkUsage;
+                }
+            }
         }
+        usage.add(lastUsage);
 
         ChatResponse full = aggregated.get();
         if (full == null || full.getResult() == null || full.getResult().getOutput() == null) {
             throw new IllegalStateException("大模型没有返回任何内容");
         }
-        return full.getResult().getOutput();
+        return full;
     }
 
     /**
@@ -287,24 +321,28 @@ public class FcAgent implements DiagnosisEngine {
      */
     private DiagnoseResponse forceFinalAnswer(String conversationId, String question,
                                               List<Message> messages, List<ReActStep> trace,
-                                              long begin, AgentEventSink sink) {
+                                              long begin, AgentEventSink sink,
+                                              UsageCounter usage, List<ToolInvocation> toolInvocations) {
         messages.add(new UserMessage(MAX_STEPS_PROMPT));
 
         String answer;
+        long llmBegin = System.nanoTime();
         if (sink == null) {
             ChatResponse response = chatModel.call(new Prompt(messages));
+            usage.add(response);
             answer = response.getResult().getOutput().getText();
         } else {
-            AssistantMessage assistant = streamAssistant(messages, null, sink);
-            answer = assistant.getText();
+            ChatResponse full = streamAssistant(messages, null, sink, usage);
+            answer = full.getResult().getOutput().getText();
         }
+        long llmMs = elapsedMs(llmBegin);
         answer = answer == null ? "" : answer;
 
         // 轮次口径与 ReAct 引擎对齐：steps = 大模型调用轮数（循环次数），
         // 不是 trace 条数 —— FC 一轮可能并行调多个工具，trace 条数会大于轮数。
         int finalRound = maxSteps + 1;
         ReActStep stepRecord = new ReActStep(finalRound, null, null, null,
-                "（达到最大轮次，强制收敛）");
+                "（达到最大轮次，强制收敛）", llmMs, 0L, true);
         trace.add(stepRecord);
         if (sink != null) {
             sink.onStep(stepRecord);
@@ -312,7 +350,7 @@ public class FcAgent implements DiagnosisEngine {
         conversationMemory.append(conversationId, question, answer);
 
         DiagnoseResponse response = buildResponse(conversationId, question, STATUS_MAX_STEPS,
-                answer, finalRound, begin, trace);
+                answer, finalRound, begin, trace, usage, toolInvocations);
         if (sink != null) {
             sink.onDone(response);
         }
@@ -377,8 +415,14 @@ public class FcAgent implements DiagnosisEngine {
     }
 
     private DiagnoseResponse buildResponse(String conversationId, String question, String status,
-                                           String answer, int steps, long begin, List<ReActStep> trace) {
-        return new DiagnoseResponse(conversationId, question, status, answer,
-                steps, System.currentTimeMillis() - begin, trace);
+                                           String answer, int steps, long begin, List<ReActStep> trace,
+                                           UsageCounter usage, List<ToolInvocation> toolInvocations) {
+        return new DiagnoseResponse(conversationId, question, name(), status, answer,
+                steps, System.currentTimeMillis() - begin, usage.toTokenUsage(),
+                List.copyOf(toolInvocations), trace);
+    }
+
+    private long elapsedMs(long beginNanos) {
+        return (System.nanoTime() - beginNanos) / 1_000_000;
     }
 }

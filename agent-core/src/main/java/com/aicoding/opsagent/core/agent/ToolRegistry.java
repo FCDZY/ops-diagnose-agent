@@ -51,23 +51,38 @@ public class ToolRegistry {
      * 如果这里直接抛异常，整个循环就断了，Agent 也就失去了"自省"的能力。
      */
     public String execute(String toolName, String actionInput) {
+        return executeWithStats(toolName, actionInput).observation();
+    }
+
+    /**
+     * 带耗时与成败标记的工具执行（时间统计用）。
+     * 语义与 {@link #execute} 完全一致：永不抛异常，失败也返回可读的错误文本。
+     */
+    public ToolExecution executeWithStats(String toolName, String actionInput) {
         OpsTool tool = tools.get(toolName);
         if (tool == null) {
-            return "错误：不存在名为 " + toolName + " 的工具。可用工具：" + tools.keySet()
-                    + "。请从可用工具中选择一个重新调用。";
+            return new ToolExecution("错误：不存在名为 " + toolName + " 的工具。可用工具：" + tools.keySet()
+                    + "。请从可用工具中选择一个重新调用。", 0L, false);
         }
+        long begin = System.nanoTime();
         try {
             log.info("执行工具 [{}]，入参: {}", toolName, actionInput);
             String observation = tool.execute(actionInput);
-            log.info("工具 [{}] 执行完成，观测结果长度: {}", toolName,
+            long costMs = elapsedMs(begin);
+            log.info("工具 [{}] 执行完成，耗时 {}ms，观测结果长度: {}", toolName, costMs,
                     observation == null ? 0 : observation.length());
-            return observation;
+            return new ToolExecution(observation, costMs, true);
         } catch (Exception e) {
+            long costMs = elapsedMs(begin);
             // 典型场景：log-service 没启动 / Nacos 里没有实例 / 参数类型不对
-            log.warn("工具 [{}] 执行失败: {}", toolName, e.getMessage());
-            return "错误：工具 " + toolName + " 执行失败（" + e.getClass().getSimpleName()
-                    + "）：" + e.getMessage() + "。可以尝试调整参数或改用其他工具。";
+            log.warn("工具 [{}] 执行失败，耗时 {}ms: {}", toolName, costMs, e.getMessage());
+            return new ToolExecution("错误：工具 " + toolName + " 执行失败（" + e.getClass().getSimpleName()
+                    + "）：" + e.getMessage() + "。可以尝试调整参数或改用其他工具。", costMs, false);
         }
+    }
+
+    private long elapsedMs(long beginNanos) {
+        return (System.nanoTime() - beginNanos) / 1_000_000;
     }
 
     public boolean contains(String toolName) {

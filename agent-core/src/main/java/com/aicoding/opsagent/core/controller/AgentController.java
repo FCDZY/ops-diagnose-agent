@@ -6,7 +6,9 @@ import com.aicoding.opsagent.core.agent.ToolRegistry;
 import com.aicoding.opsagent.core.dto.DiagnoseRequest;
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.dto.ReActStep;
+import com.aicoding.opsagent.core.dto.TokenUsage;
 import com.aicoding.opsagent.core.dto.ToolInfo;
+import com.aicoding.opsagent.core.dto.ToolInvocation;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,12 +75,14 @@ public class AgentController {
             // 即使参数不合法，也返回结构完整的 DiagnoseResponse，
             // 调用方（以及以后接的前端）只处理一种响应结构，不用再区分错误格式
             return new DiagnoseResponse(request == null ? null : request.conversationId(),
-                    null, "ERROR", "question 不能为空，请传入自然语言运维提问。", 0, 0L, List.of());
+                    null, engineName, "ERROR", "question 不能为空，请传入自然语言运维提问。",
+                    0, 0L, TokenUsage.ZERO, List.of(), List.of());
         }
         DiagnosisEngine engine = engines.get(engineName);
         if (engine == null) {
-            return new DiagnoseResponse(request.conversationId(), request.question(), "ERROR",
-                    "未知的 engine: " + engineName + "。可选值：" + engines.keySet(), 0, 0L, List.of());
+            return new DiagnoseResponse(request.conversationId(), request.question(), engineName, "ERROR",
+                    "未知的 engine: " + engineName + "。可选值：" + engines.keySet(),
+                    0, 0L, TokenUsage.ZERO, List.of(), List.of());
         }
 
         log.info("收到诊断请求: conversationId={}, engine={}, question={}",
@@ -92,11 +96,11 @@ public class AgentController {
             return response;
         } catch (Exception e) {
             log.error("诊断执行失败", e);
-            return new DiagnoseResponse(request.conversationId(), request.question(), "ERROR",
+            return new DiagnoseResponse(request.conversationId(), request.question(), engineName, "ERROR",
                     "诊断执行失败：" + e.getClass().getSimpleName() + " - " + e.getMessage()
                             + "\n\n常见原因：1) 没有配置 DEEPSEEK_API_KEY 环境变量；"
                             + "2) 网络无法访问 api.deepseek.com；3) 账户余额不足。",
-                    0, System.currentTimeMillis() - begin, List.of());
+                    0, System.currentTimeMillis() - begin, TokenUsage.ZERO, List.of(), List.of());
         }
     }
 
@@ -112,8 +116,12 @@ public class AgentController {
      * <pre>
      * event: start   data: {"conversationId":"demo-001","tools":["search_knowledge","search_logs"]}
      * event: token   data: {"thought":"我先查一下最近  （模型原始输出的增量片段，JSON 可能被切成两半）
+     * event: round   data: {"round":1,"llmMs":3210}                        ← 本轮大模型调用耗时
+     * event: tool_start data: {"round":1,"tool":"search_logs","input":"{...}"}
+     * event: tool_end   data: {"round":1,"tool":"search_logs","costMs":12,"success":true}
      * event: step    data: {"step":1,"thought":"...","action":"search_logs","observation":"..."}   ← 完整的一步
-     * event: done    data: {"status":"FINISHED","answer":"## 一、故障现象...","trace":[...]}        ← 最终结构化结果
+     * event: done    data: {"engine":"react","status":"FINISHED","usage":{...},
+     *                        "toolInvocations":[...],"trace":[...]}                                  ← 最终结构化结果
      * event: error   data: {"message":"诊断执行失败：..."}
      * </pre>
      * 前端推荐做法：用 {@code token} 事件做"打字机"效果，用 {@code step} 事件渲染推理时间线，
@@ -228,6 +236,23 @@ public class AgentController {
         @Override
         public void onStep(ReActStep step) {
             emit("step", toJson(step));
+        }
+
+        @Override
+        public void onRound(int round, long llmMs) {
+            emit("round", toJson(Map.of("round", round, "llmMs", llmMs)));
+        }
+
+        @Override
+        public void onToolStart(int round, String toolName, String actionInput) {
+            emit("tool_start", toJson(Map.of("round", round, "tool", toolName,
+                    "input", actionInput == null ? "" : actionInput)));
+        }
+
+        @Override
+        public void onToolEnd(int round, ToolInvocation invocation) {
+            emit("tool_end", toJson(Map.of("round", round, "tool", invocation.name(),
+                    "costMs", invocation.costMs(), "success", invocation.success())));
         }
 
         @Override

@@ -2,6 +2,8 @@ package com.aicoding.opsagent.core.agent;
 
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.dto.ReActStep;
+import com.aicoding.opsagent.core.dto.TokenUsage;
+import com.aicoding.opsagent.core.dto.ToolInvocation;
 import com.aicoding.opsagent.core.memory.ConversationMemory;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -114,6 +116,8 @@ public class ReActAgent implements DiagnosisEngine {
     public DiagnoseResponse diagnose(String conversationId, String question) {
         long begin = System.currentTimeMillis();
         List<ReActStep> trace = new ArrayList<>();
+        List<ToolInvocation> toolInvocations = new ArrayList<>();
+        UsageCounter usage = new UsageCounter();
 
         // ---------- 组装初始消息 ----------
         List<Message> messages = new ArrayList<>();
@@ -126,34 +130,41 @@ public class ReActAgent implements DiagnosisEngine {
         for (int step = 1; step <= maxSteps; step++) {
             log.info("===== ReAct 第 {}/{} 轮，开始调用大模型 =====", step, maxSteps);
 
-            String raw = callLlm(messages);
+            long llmBegin = System.nanoTime();
+            String raw = callLlm(messages, usage);
+            long llmMs = elapsedMs(llmBegin);
             LlmAction action = parse(raw);
             log.info("第 {} 轮 模型思考: {}", step, action.thought());
 
             // ---- 情况 1：模型给出了最终答案，循环收敛 ----
             if (action.hasFinalAnswer()) {
                 log.info("第 {} 轮 模型给出最终诊断报告，循环结束", step);
-                trace.add(new ReActStep(step, action.thought(), null, null, "（无需工具，直接给出结论）"));
+                trace.add(new ReActStep(step, action.thought(), null, null, "（无需工具，直接给出结论）",
+                        llmMs, 0L, true));
                 conversationMemory.append(conversationId, question, action.finalAnswer());
                 return buildResponse(conversationId, question, STATUS_FINISHED,
-                        action.finalAnswer(), step, begin, trace);
+                        action.finalAnswer(), step, begin, trace, usage, toolInvocations);
             }
 
             // ---- 情况 2：模型既没给 action 也没给 finalAnswer（输出格式跑偏了）----
             if (!action.hasAction()) {
                 log.warn("第 {} 轮 模型输出既无 action 也无 finalAnswer，按最终答案处理", step);
-                trace.add(new ReActStep(step, action.thought(), null, null, "（模型输出无法解析为工具调用，已按结论处理）"));
+                trace.add(new ReActStep(step, action.thought(), null, null,
+                        "（模型输出无法解析为工具调用，已按结论处理）", llmMs, 0L, true));
                 conversationMemory.append(conversationId, question, raw);
-                return buildResponse(conversationId, question, STATUS_FINISHED, raw, step, begin, trace);
+                return buildResponse(conversationId, question, STATUS_FINISHED, raw, step, begin,
+                        trace, usage, toolInvocations);
             }
 
             // ---- 情况 3：模型要求调用工具 ----
             // 这一行触发"工具 -> Feign -> log-service/rag-service"的完整远程调用链路。
             // 注意：工具执行失败也会返回一句错误文本，不会抛异常打断循环，
             // 模型看到错误后会自己换个参数或换个工具重试。
-            String observation = toolRegistry.execute(action.action(), action.actionInputText());
+            ToolExecution execution = toolRegistry.executeWithStats(action.action(), action.actionInputText());
+            String observation = execution.observation();
             trace.add(new ReActStep(step, action.thought(), action.action(),
-                    action.actionInputText(), observation));
+                    action.actionInputText(), observation, llmMs, execution.costMs(), execution.success()));
+            toolInvocations.add(new ToolInvocation(action.action(), execution.costMs(), execution.success()));
 
             // ---- 把这一轮的"模型输出"和"工具观测"都写回上下文，供下一轮推理使用 ----
             messages.add(new AssistantMessage(raw));
@@ -165,7 +176,7 @@ public class ReActAgent implements DiagnosisEngine {
 
         // ---------- 轮次用尽仍未收敛：强制收尾，保证接口永远有结果返回 ----------
         log.warn("已达最大轮次 {}，强制模型给出结论", maxSteps);
-        return forceFinalAnswer(conversationId, question, messages, trace, begin);
+        return forceFinalAnswer(conversationId, question, messages, trace, begin, usage, toolInvocations);
     }
 
     /**
@@ -185,6 +196,8 @@ public class ReActAgent implements DiagnosisEngine {
     public DiagnoseResponse diagnoseStream(String conversationId, String question, AgentEventSink sink) {
         long begin = System.currentTimeMillis();
         List<ReActStep> trace = new ArrayList<>();
+        List<ToolInvocation> toolInvocations = new ArrayList<>();
+        UsageCounter usage = new UsageCounter();
 
         List<Message> messages = new ArrayList<>();
         messages.add(new SystemMessage(buildSystemPrompt()));
@@ -199,18 +212,22 @@ public class ReActAgent implements DiagnosisEngine {
                 }
                 log.info("===== ReAct 流式 第 {}/{} 轮 =====", step, maxSteps);
 
-                String raw = streamLlm(messages, sink);
+                long llmBegin = System.nanoTime();
+                String raw = streamLlm(messages, sink, usage);
+                long llmMs = elapsedMs(llmBegin);
+                sink.onRound(step, llmMs);
                 LlmAction action = parse(raw);
                 log.info("第 {} 轮 模型思考: {}", step, action.thought());
 
                 // 情况 1：给出最终答案
                 if (action.hasFinalAnswer()) {
-                    ReActStep stepRecord = new ReActStep(step, action.thought(), null, null, "（无需工具，直接给出结论）");
+                    ReActStep stepRecord = new ReActStep(step, action.thought(), null, null,
+                            "（无需工具，直接给出结论）", llmMs, 0L, true);
                     trace.add(stepRecord);
                     sink.onStep(stepRecord);
                     conversationMemory.append(conversationId, question, action.finalAnswer());
                     DiagnoseResponse response = buildResponse(conversationId, question, STATUS_FINISHED,
-                            action.finalAnswer(), step, begin, trace);
+                            action.finalAnswer(), step, begin, trace, usage, toolInvocations);
                     sink.onDone(response);
                     return response;
                 }
@@ -218,26 +235,31 @@ public class ReActAgent implements DiagnosisEngine {
                 // 情况 2：格式跑偏，降级当结论
                 if (!action.hasAction()) {
                     ReActStep stepRecord = new ReActStep(step, action.thought(), null, null,
-                            "（模型输出无法解析为工具调用，已按结论处理）");
+                            "（模型输出无法解析为工具调用，已按结论处理）", llmMs, 0L, true);
                     trace.add(stepRecord);
                     sink.onStep(stepRecord);
                     conversationMemory.append(conversationId, question, raw);
                     DiagnoseResponse response = buildResponse(conversationId, question, STATUS_FINISHED,
-                            raw, step, begin, trace);
+                            raw, step, begin, trace, usage, toolInvocations);
                     sink.onDone(response);
                     return response;
                 }
 
                 // 情况 3：调用工具（Feign 远程调用），把观测结果作为一个 step 事件推给前端
-                String observation = toolRegistry.execute(action.action(), action.actionInputText());
+                sink.onToolStart(step, action.action(), action.actionInputText());
+                ToolExecution execution = toolRegistry.executeWithStats(action.action(), action.actionInputText());
+                ToolInvocation invocation = new ToolInvocation(action.action(), execution.costMs(), execution.success());
+                toolInvocations.add(invocation);
+                sink.onToolEnd(step, invocation);
                 ReActStep stepRecord = new ReActStep(step, action.thought(), action.action(),
-                        action.actionInputText(), observation);
+                        action.actionInputText(), execution.observation(),
+                        llmMs, execution.costMs(), execution.success());
                 trace.add(stepRecord);
                 sink.onStep(stepRecord);
 
                 messages.add(new AssistantMessage(raw));
                 messages.add(new UserMessage(
-                        "Observation（工具 " + action.action() + " 的执行结果）：\n" + observation
+                        "Observation（工具 " + action.action() + " 的执行结果）：\n" + execution.observation()
                                 + "\n\n请继续：如果信息已经足够，输出 finalAnswer；否则继续调用工具。"));
             }
 
@@ -246,16 +268,19 @@ public class ReActAgent implements DiagnosisEngine {
             messages.add(new UserMessage(
                     "已达到最大推理轮次限制。请立即基于上面所有 Observation 中已经获取到的事实，"
                             + "输出 finalAnswer（Markdown 格式的完整诊断报告）。只输出一个 JSON 对象。"));
-            String raw = streamLlm(messages, sink);
+            long llmBegin = System.nanoTime();
+            String raw = streamLlm(messages, sink, usage);
+            long llmMs = elapsedMs(llmBegin);
+            sink.onRound(trace.size() + 1, llmMs);
             LlmAction action = parse(raw);
             String answer = action.hasFinalAnswer() ? action.finalAnswer() : raw;
             ReActStep stepRecord = new ReActStep(trace.size() + 1, action.thought(), null, null,
-                    "（达到最大轮次，强制收敛）");
+                    "（达到最大轮次，强制收敛）", llmMs, 0L, true);
             trace.add(stepRecord);
             sink.onStep(stepRecord);
             conversationMemory.append(conversationId, question, answer);
             DiagnoseResponse response = buildResponse(conversationId, question, STATUS_MAX_STEPS,
-                    answer, trace.size(), begin, trace);
+                    answer, trace.size(), begin, trace, usage, toolInvocations);
             sink.onDone(response);
             return response;
 
@@ -281,8 +306,9 @@ public class ReActAgent implements DiagnosisEngine {
      * {@code toIterable()} 把响应式流桥接回阻塞式遍历，两种编程模型就能共存了。
      * 因为它是阻塞的，所以调用方必须把整个循环放到独立的弹性线程池上执行。
      */
-    private String streamLlm(List<Message> messages, AgentEventSink sink) {
+    private String streamLlm(List<Message> messages, AgentEventSink sink, UsageCounter usage) {
         StringBuilder full = new StringBuilder();
+        TokenUsage lastUsage = TokenUsage.ZERO;
         for (ChatResponse chunk : chatModel.stream(new Prompt(messages)).toIterable()) {
             if (sink.isCancelled()) {
                 throw new CancellationException("客户端已断开，停止大模型流式输出");
@@ -293,7 +319,14 @@ public class ReActAgent implements DiagnosisEngine {
                 full.append(delta);
                 sink.onToken(delta);
             }
+            if (chunk.getMetadata() != null) {
+                TokenUsage chunkUsage = TokenUsage.from(chunk.getMetadata().getUsage());
+                if (chunkUsage.totalTokens() > 0) {
+                    lastUsage = chunkUsage;
+                }
+            }
         }
+        usage.add(lastUsage);
         log.debug("流式输出完成，本轮共 {} 个字符", full.length());
         return full.toString();
     }
@@ -308,8 +341,9 @@ public class ReActAgent implements DiagnosisEngine {
      * <p>模型名、温度等参数在 application.yml 的 {@code spring.ai.openai.chat.options} 里配置，
      * 代码里不再硬编码，换模型（如从 deepseek-chat 换到 qwen）不用改代码。
      */
-    private String callLlm(List<Message> messages) {
+    private String callLlm(List<Message> messages, UsageCounter usage) {
         ChatResponse response = chatModel.call(new Prompt(messages));
+        usage.add(response);
         String text = response.getResult().getOutput().getText();
         log.debug("大模型原始输出:\n{}", text);
         return text == null ? "" : text;
@@ -427,20 +461,25 @@ public class ReActAgent implements DiagnosisEngine {
      * 这样即使模型前面一直在绕圈，用户依然能拿到一份（基于真实工具结果的）报告。
      */
     private DiagnoseResponse forceFinalAnswer(String conversationId, String question,
-                                              List<Message> messages, List<ReActStep> trace, long begin) {
+                                              List<Message> messages, List<ReActStep> trace, long begin,
+                                              UsageCounter usage, List<ToolInvocation> toolInvocations) {
         messages.add(new UserMessage(
                 "已达到最大推理轮次限制。请立即基于上面所有 Observation 中已经获取到的事实，"
                         + "输出 finalAnswer（Markdown 格式的完整诊断报告）。"
                         + "如果某些信息确实缺失，就在报告中如实说明“信息不足”，不要编造。"
                         + "只输出一个 JSON 对象。"));
 
-        String raw = callLlm(messages);
+        long llmBegin = System.nanoTime();
+        String raw = callLlm(messages, usage);
+        long llmMs = elapsedMs(llmBegin);
         LlmAction action = parse(raw);
         String answer = action.hasFinalAnswer() ? action.finalAnswer() : raw;
-        trace.add(new ReActStep(trace.size() + 1, action.thought(), null, null, "（达到最大轮次，强制收敛）"));
+        trace.add(new ReActStep(trace.size() + 1, action.thought(), null, null,
+                "（达到最大轮次，强制收敛）", llmMs, 0L, true));
 
         conversationMemory.append(conversationId, question, answer);
-        return buildResponse(conversationId, question, STATUS_MAX_STEPS, answer, trace.size(), begin, trace);
+        return buildResponse(conversationId, question, STATUS_MAX_STEPS, answer, trace.size(), begin,
+                trace, usage, toolInvocations);
     }
 
     /**
@@ -498,9 +537,15 @@ public class ReActAgent implements DiagnosisEngine {
     }
 
     private DiagnoseResponse buildResponse(String conversationId, String question, String status,
-                                           String answer, int steps, long begin, List<ReActStep> trace) {
-        return new DiagnoseResponse(conversationId, question, status, answer,
-                steps, System.currentTimeMillis() - begin, trace);
+                                           String answer, int steps, long begin, List<ReActStep> trace,
+                                           UsageCounter usage, List<ToolInvocation> toolInvocations) {
+        return new DiagnoseResponse(conversationId, question, name(), status, answer,
+                steps, System.currentTimeMillis() - begin, usage.toTokenUsage(),
+                List.copyOf(toolInvocations), trace);
+    }
+
+    private long elapsedMs(long beginNanos) {
+        return (System.nanoTime() - beginNanos) / 1_000_000;
     }
 
     /** 剥掉 ```json ... ``` 围栏 */

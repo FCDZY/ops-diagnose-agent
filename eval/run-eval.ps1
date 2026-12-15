@@ -268,6 +268,20 @@ function Invoke-E2eEval {
             if (-not [string]::IsNullOrWhiteSpace($s.action) -and $used -notcontains $s.action) { $used += $s.action }
         }
 
+        # 时间 / Token 统计（来自 agent-core 的 trace.llmMs / trace.toolMs / usage 字段）。
+        # FC 一轮并发调用多个工具时，同一次 LLM 调用的耗时会在多条 trace 上重复出现，
+        # 所以 LLM 耗时按 step 去重后再求和；工具耗时则逐条累加。
+        $llmByStep = @{}
+        $toolMsTotal = 0
+        foreach ($s in @($resp.trace)) {
+            if ($null -eq $s) { continue }
+            if (-not $llmByStep.ContainsKey([int]$s.step)) { $llmByStep[[int]$s.step] = [int]$s.llmMs }
+            $toolMsTotal += [int]$s.toolMs
+        }
+        $llmMsTotal = 0
+        foreach ($v in $llmByStep.Values) { $llmMsTotal += [int]$v }
+        $tokens = if ($resp.usage) { [int]$resp.usage.totalTokens } else { 0 }
+
         $exp = Split-Tools $c.expectedTools
         $anyTool = ($c.expectedTools -eq 'any')
 
@@ -293,6 +307,9 @@ $abstained = $answer -match '(未收录|没有收录|知识库(中|里)?(没有|
             toolCalls  = $toolCalls
             ms         = [int]$resp.elapsedMs
             wallMs     = [int]$sw.ElapsedMilliseconds
+            tokens     = $tokens
+            llmMs      = $llmMsTotal
+            toolMs     = $toolMsTotal
             expected   = $c.expectedTools
             used       = ($used -join '+')
             hitAll     = $hitAll
@@ -321,6 +338,9 @@ $abstained = $answer -match '(未收录|没有收录|知识库(中|里)?(没有|
     $stepsArr = @($rows | ForEach-Object { $_.steps })
     $toolArr = @($rows | ForEach-Object { $_.toolCalls })
     $msArr = @($rows | ForEach-Object { $_.ms })
+    $tokenArr = @($rows | ForEach-Object { $_.tokens })
+    $llmArr = @($rows | ForEach-Object { $_.llmMs })
+    $toolMsArr = @($rows | ForEach-Object { $_.toolMs })
 
     return [pscustomobject]@{
         kind        = 'e2e'
@@ -332,6 +352,9 @@ $abstained = $answer -match '(未收录|没有收录|知识库(中|里)?(没有|
         complete    = $complete
         avgSteps    = [Math]::Round((($stepsArr | Measure-Object -Average).Average), 2)
         avgToolCalls = [Math]::Round((($toolArr | Measure-Object -Average).Average), 2)
+        avgTokens   = [Math]::Round((($tokenArr | Measure-Object -Average).Average), 0)
+        avgLlmMs    = [Math]::Round((($llmArr | Measure-Object -Average).Average), 0)
+        avgToolMs   = [Math]::Round((($toolMsArr | Measure-Object -Average).Average), 0)
         p95Ms       = Get-Percentile -Values $msArr -P 0.95
         rows        = $rows
     }
@@ -412,18 +435,21 @@ function Write-Report {
         $L.Add("| 工具选择精确 | $(Format-Rate $E2e.precision) | ≥ 80% | $(if ($E2e.precision -ge 0.80) { '✅' } else { '❌' }) |")
         $L.Add("| 平均轮数（LLM 循环次数） | $($E2e.avgSteps) | ≤ 4 | $(if ($E2e.avgSteps -le 4) { '✅' } else { '❌' }) |")
         $L.Add("| 平均工具调用次数 | $($E2e.avgToolCalls) | — | — |")
+        $L.Add("| 平均 Token 消耗 | $($E2e.avgTokens) | — | — |")
+        $L.Add("| 平均 LLM 耗时 | $($E2e.avgLlmMs) ms | — | — |")
+        $L.Add("| 平均工具耗时 | $($E2e.avgToolMs) ms | — | — |")
         $L.Add("| P95 延迟 | $($E2e.p95Ms) ms | < 30000ms | $(if ($E2e.p95Ms -lt 30000) { '✅' } else { '❌' }) |")
         $L.Add("| 报告完整率 | $(Format-Rate $E2e.complete) | ≥ 90% | $(if ($E2e.complete -ge 0.90) { '✅' } else { '❌' }) |")
         $L.Add("| 拒答准确率（负样本） | $(Format-Rate $E2e.abstainRate) | ≥ 75% | $(if ($E2e.abstainRate -ge 0.75) { '✅' } else { '❌' }) |")
         $L.Add('')
         $L.Add('### 逐题明细')
         $L.Add('')
-        $L.Add('| 题号 | 状态 | 轮数 | 工具调用 | 耗时 | 期望工具 | 实际工具 | 召回 | 精确 | 含根因 | 含建议 | 拒答 |')
-        $L.Add('|------|------|------|----------|------|----------|----------|------|------|--------|--------|------|')
+        $L.Add('| 题号 | 状态 | 轮数 | 工具调用 | 耗时 | Token | LLM耗时 | 工具耗时 | 期望工具 | 实际工具 | 召回 | 精确 | 含根因 | 含建议 | 拒答 |')
+        $L.Add('|------|------|------|----------|------|-------|---------|----------|----------|----------|------|------|--------|--------|------|')
         foreach ($r in $E2e.rows) {
             $recallMark = if ($r.anyTool) { '—' } elseif ($r.hitAll) { '✅' } else { '❌' }
             $preciseMark = if ($r.anyTool) { '—' } elseif ($r.noExtra) { '✅' } else { '❌' }
-            $L.Add("| $($r.id) | $($r.status) | $($r.steps) | $($r.toolCalls) | $($r.ms)ms | $($r.expected) | $($r.used) | $recallMark | $preciseMark | $(if ($r.hasCause) { '✅' } else { '❌' }) | $(if ($r.hasAction) { '✅' } else { '❌' }) | $(if ($r.isNegative) { if ($r.abstained) { '✅' } else { '❌编造' } } else { '—' }) |")
+            $L.Add("| $($r.id) | $($r.status) | $($r.steps) | $($r.toolCalls) | $($r.ms)ms | $($r.tokens) | $($r.llmMs)ms | $($r.toolMs)ms | $($r.expected) | $($r.used) | $recallMark | $preciseMark | $(if ($r.hasCause) { '✅' } else { '❌' }) | $(if ($r.hasAction) { '✅' } else { '❌' }) | $(if ($r.isNegative) { if ($r.abstained) { '✅' } else { '❌编造' } } else { '—' }) |")
         }
         $L.Add('')
     }

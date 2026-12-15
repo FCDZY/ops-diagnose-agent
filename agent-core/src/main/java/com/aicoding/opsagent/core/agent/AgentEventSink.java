@@ -2,6 +2,7 @@ package com.aicoding.opsagent.core.agent;
 
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.dto.ReActStep;
+import com.aicoding.opsagent.core.dto.ToolInvocation;
 
 import java.util.List;
 
@@ -33,6 +34,18 @@ public interface AgentEventSink {
 
     /** 跑完一轮 ReAct（拿到一次工具观测结果，或者直接得出结论） */
     void onStep(ReActStep step);
+
+    /** 一轮大模型调用结束（时间统计用）：round 是轮次，llmMs 是这一轮大模型调用的耗时 */
+    default void onRound(int round, long llmMs) {
+    }
+
+    /** 工具开始执行（前端可据此把对应工具节点标成"调用中"） */
+    default void onToolStart(int round, String toolName, String actionInput) {
+    }
+
+    /** 工具执行结束（含耗时与成败） */
+    default void onToolEnd(int round, ToolInvocation invocation) {
+    }
 
     /** 全部结束，给出最终结构化结果 */
     void onDone(DiagnoseResponse response);
