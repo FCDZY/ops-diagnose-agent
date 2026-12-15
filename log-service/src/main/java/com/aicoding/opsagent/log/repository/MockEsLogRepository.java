@@ -1,6 +1,7 @@
 package com.aicoding.opsagent.log.repository;
 
 import com.aicoding.opsagent.log.dto.LogEntry;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
@@ -40,7 +41,8 @@ import java.util.concurrent.ThreadLocalRandom;
  * 这正是"要不要先查 WARN 再查 ERROR"这类推理存在的意义，也是本项目的演示看点。
  */
 @Repository
-public class MockEsLogRepository {
+@ConditionalOnProperty(name = "ops-agent.log.source", havingValue = "mock", matchIfMissing = true)
+public class MockEsLogRepository implements LogSource {
 
     /** 日志时间格式：yyyy-MM-dd HH:mm:ss.SSS（和真实日志文件里的格式保持一致） */
     private static final DateTimeFormatter TIME_FORMATTER =
@@ -155,6 +157,11 @@ public class MockEsLogRepository {
     /** 当前可检索的服务列表。Agent 传错服务名时用它给出提示，避免模型反复用错的参数重试。 */
     public List<String> knownServices() {
         return TEMPLATES.stream().map(LogTemplate::serviceName).distinct().sorted().toList();
+    }
+
+    @Override
+    public String sourceName() {
+        return "mock-es（内存模板合成）";
     }
 
     /** 把模板里的占位符替换成随机但合理的值，让日志看起来是"真"的 */

@@ -92,6 +92,9 @@ spring:
 ops-agent:
   rag:
     vector-auto-index: true
+    # 真实知识库导入：从目录批量导入 Markdown 运维手册（相对启动目录，默认仓库根目录的 knowledge/）
+    import-dir: ${KNOWLEDGE_IMPORT_DIR:knowledge}
+    import-on-startup: ${KNOWLEDGE_IMPORT_ON_STARTUP:true}
 
 logging:
   level:

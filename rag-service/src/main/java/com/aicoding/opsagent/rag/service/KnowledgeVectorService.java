@@ -10,6 +10,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -72,6 +74,7 @@ public class KnowledgeVectorService {
      * 真实场景应该做成"文档新增/修改时增量同步"（或定时任务），
      * 否则每次发布都把所有文档重新 embed 一遍，既浪费调用费又拖慢启动。
      */
+    @Order(Ordered.LOWEST_PRECEDENCE)
     @EventListener(ApplicationReadyEvent.class)
     public void autoIndexOnStartup() {
         if (!autoIndex) {

@@ -3,7 +3,9 @@ package com.aicoding.opsagent.log.service;
 import com.aicoding.opsagent.log.dto.LogEntry;
 import com.aicoding.opsagent.log.dto.LogQueryRequest;
 import com.aicoding.opsagent.log.dto.LogSearchResult;
-import com.aicoding.opsagent.log.repository.MockEsLogRepository;
+import com.aicoding.opsagent.log.repository.LogSource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -28,6 +30,8 @@ import java.util.List;
 @Service
 public class LogQueryService {
 
+    private static final Logger log = LoggerFactory.getLogger(LogQueryService.class);
+
     /** 未指定时间范围时的默认查询窗口：最近 10 分钟（故障排查最常用的窗口） */
     private static final int DEFAULT_MINUTES = 10;
 
@@ -40,10 +44,12 @@ public class LogQueryService {
     private static final DateTimeFormatter DISPLAY_FORMATTER =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
-    private final MockEsLogRepository logRepository;
+    /** 统一依赖 LogSource 抽象，具体是 mock 还是真实文件由配置决定 */
+    private final LogSource logSource;
 
-    public LogQueryService(MockEsLogRepository logRepository) {
-        this.logRepository = logRepository;
+    public LogQueryService(LogSource logSource) {
+        this.logSource = logSource;
+        log.info("日志服务启动，当前数据源：{}，可检索服务：{}", logSource.sourceName(), logSource.knownServices());
     }
 
     /**
@@ -79,7 +85,7 @@ public class LogQueryService {
         int limit = (req.limit() != null && req.limit() > 0) ? Math.min(req.limit(), MAX_LIMIT) : 50;
 
         // ---------- 3. 查询（当前是 Mock ES，换成真 ES 时这一行替换成 ES 客户端调用）----------
-        List<LogEntry> logs = logRepository.search(
+        List<LogEntry> logs = logSource.search(
                 req.serviceName(), req.level(), req.keyword(), start, end, limit);
 
         long tookMs = System.currentTimeMillis() - begin;
@@ -108,7 +114,7 @@ public class LogQueryService {
         if (!logs.isEmpty()) {
             return null;
         }
-        List<String> services = logRepository.knownServices();
+        List<String> services = logSource.knownServices();
         // 情况一：服务名根本不存在 —— 直接把可选值列出来
         if (req.serviceName() != null && !req.serviceName().isBlank()
                 && services.stream().noneMatch(s -> s.equalsIgnoreCase(req.serviceName()))) {

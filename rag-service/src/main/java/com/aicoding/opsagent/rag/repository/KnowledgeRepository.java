@@ -1,5 +1,6 @@
 package com.aicoding.opsagent.rag.repository;
 
+import com.aicoding.opsagent.rag.dto.KnowledgeImportRequest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
@@ -142,5 +143,30 @@ public class KnowledgeRepository {
         return jdbcTemplate.query(
                 "SELECT " + COLUMNS + " FROM ops_knowledge WHERE id IN (" + placeholders + ")",
                 ROW_MAPPER, ids.toArray());
+    }
+
+    /**
+     * 保存/更新一篇知识文档（按 title 幂等：相同标题覆盖更新，不会重复插入）。
+     *
+     * @return 文档 id；重复导入时返回原 id
+     */
+    public long save(KnowledgeImportRequest request) {
+        List<Long> existing = jdbcTemplate.queryForList(
+                "SELECT id FROM ops_knowledge WHERE title = ?", Long.class, request.title());
+        if (!existing.isEmpty()) {
+            long id = existing.get(0);
+            jdbcTemplate.update(
+                    "UPDATE ops_knowledge SET category = ?, keywords = ?, symptom = ?, cause = ?, solution = ? WHERE id = ?",
+                    request.category(), request.keywords(), request.symptom(), request.cause(), request.solution(), id);
+            return id;
+        }
+        Long nextId = jdbcTemplate.queryForObject(
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM ops_knowledge", Long.class);
+        long id = nextId == null ? 1 : nextId;
+        jdbcTemplate.update(
+                "INSERT INTO ops_knowledge (id, title, category, keywords, symptom, cause, solution) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                id, request.title(), request.category(), request.keywords(),
+                request.symptom(), request.cause(), request.solution());
+        return id;
     }
 }

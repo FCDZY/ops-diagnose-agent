@@ -1,8 +1,11 @@
 package com.aicoding.opsagent.rag.controller;
 
 import com.aicoding.opsagent.rag.dto.KnowledgeQueryRequest;
+import com.aicoding.opsagent.rag.dto.KnowledgeImportRequest;
+import com.aicoding.opsagent.rag.dto.KnowledgeImportResult;
 import com.aicoding.opsagent.rag.dto.KnowledgeSearchResult;
 import com.aicoding.opsagent.rag.dto.ReindexResult;
+import com.aicoding.opsagent.rag.service.KnowledgeImportService;
 import com.aicoding.opsagent.rag.service.KnowledgeSearchService;
 import com.aicoding.opsagent.rag.service.KnowledgeVectorService;
 import org.slf4j.Logger;
@@ -52,11 +55,14 @@ public class KnowledgeController {
 
     private final KnowledgeSearchService knowledgeSearchService;
     private final KnowledgeVectorService knowledgeVectorService;
+    private final KnowledgeImportService knowledgeImportService;
 
     public KnowledgeController(KnowledgeSearchService knowledgeSearchService,
-                               KnowledgeVectorService knowledgeVectorService) {
+                               KnowledgeVectorService knowledgeVectorService,
+                               KnowledgeImportService knowledgeImportService) {
         this.knowledgeSearchService = knowledgeSearchService;
         this.knowledgeVectorService = knowledgeVectorService;
+        this.knowledgeImportService = knowledgeImportService;
     }
 
     /**
@@ -93,5 +99,24 @@ public class KnowledgeController {
         long tookMs = System.currentTimeMillis() - begin;
         log.info("向量索引重建完成: indexed={}, tookMs={}", indexed, tookMs);
         return new ReindexResult(indexed, tookMs, knowledgeVectorService.available());
+    }
+
+    /** 导入单篇结构化文档（title/category/keywords/symptom/cause/solution），并重建向量索引。 */
+    @PostMapping("/documents")
+    public KnowledgeImportResult importDocument(@RequestBody(required = false) KnowledgeImportRequest request) {
+        log.info("收到知识文档导入请求: title={}", request == null ? null : request.title());
+        KnowledgeImportResult result = knowledgeImportService.importDocument(request);
+        log.info("知识文档导入完成: imported={}, skipped={}, indexedDocs={}, tookMs={}",
+                result.imported(), result.skipped(), result.indexedDocs(), result.tookMs());
+        return result;
+    }
+
+    /** 批量导入目录下的 Markdown 手册（配置项 ops-agent.rag.import-dir），并重建向量索引。 */
+    @PostMapping("/import")
+    public KnowledgeImportResult importDirectory() {
+        KnowledgeImportResult result = knowledgeImportService.importFromDirectory();
+        log.info("知识库目录导入完成: imported={}, skipped={}, indexedDocs={}, tookMs={}",
+                result.imported(), result.skipped(), result.indexedDocs(), result.tookMs());
+        return result;
     }
 }

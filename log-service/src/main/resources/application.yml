@@ -21,7 +21,7 @@ spring:
         # 服务实例的元数据，可以在 Nacos 控制台看到，多实例部署时用于区分
         metadata:
           version: v1
-          desc: 短链接业务日志检索（Mock ES）
+          desc: 短链接业务日志检索（Mock ES / 文件采集）
 
   # ---------- JSON 时间格式 ----------
   # 本服务对外的时间字段（请参见 LogEntry.timestamp / LogSearchResult.windowStart）都是预先格式化好的字符串，
@@ -35,3 +35,14 @@ logging:
     com.aicoding.opsagent.log: DEBUG
   pattern:
     console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"
+
+# ==================== 日志数据源配置 ====================
+ops-agent:
+  log:
+    # mock：内存模板合成，开箱即用；file：读取被监控项目的真实日志文件
+    source: ${LOG_SOURCE:mock}
+    file:
+      # 相对路径按启动目录解析；从仓库根目录启动时指向 ../short-link/logs/shortlink.log
+      path: ${SHORTLINK_LOG_FILE:../short-link/logs/shortlink.log}
+      # 文件里的日志没有 serviceName 字段，由采集配置统一打标
+      service-name: ${SHORTLINK_SERVICE_NAME:shortlink-service}
