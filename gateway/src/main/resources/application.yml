@@ -7,6 +7,9 @@ spring:
 
   cloud:
     nacos:
+      # Nacos 3.x 默认开启鉴权，注册必须带账号密码；可用环境变量覆盖
+      username: ${NACOS_USERNAME:nacos}
+      password: ${NACOS_PASSWORD:nacos}
       discovery:
         server-addr: 127.0.0.1:8848
         namespace: public

@@ -75,9 +75,9 @@ Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · ReAct Agent · OpenFeign
 | 模块 | 端口 | 职责 | 技术要点 |
 |---|---|---|---|
 | **agent-gateway** | 8080 | 统一入口、路由、限流、鉴权、SSE 透传 | Gateway WebFlux、自定义 `GlobalFilter` |
-| **agent-core** | 8081 | 智能体编排、工具注册与执行、报告生成 | Spring AI、手写 ReAct、OpenFeign |
+| **agent-core** | 8081 | 智能体编排、工具注册与执行、报告生成 | Spring AI、双引擎（手写 ReAct + 原生 Function Calling）、OpenFeign |
 | **log-service** | 8082 | 采集并检索被监控业务的日志 | Spring MVC、Mock ES（内存合成） |
-| **rag-service** | 8083 | 运维知识库存储与关键词检索 | Spring MVC、JdbcTemplate、MySQL/H2 |
+| **rag-service** | 8083 | 运维知识库存储与三模式检索 | Spring MVC、JdbcTemplate、MySQL/H2、Jieba、Redis Stack 向量库 |
 
 ---
 
@@ -112,6 +112,14 @@ log-service 返回的完整 JSON 含 `traceId/logger/thread`，10 条日志就�
 **⑥ 限流用自研令牌桶，并明确知道它的边界**
 
 官方 `RequestRateLimiter` 依赖 Redis。自研零依赖，但**多实例部署时每个实例各限各的，集群下不准**——这个局限我在代码注释和文档里都主动标注了。
+
+**⑦ 同一套工具，两种协议：文本 ReAct 与原生 Function Calling 并列**
+
+`DiagnosisEngine` 接口隔离两种引擎：`ReActAgent`（文本 JSON 协议，每轮一个动作、完全可审计）与 `FcAgent`（原生 `tool_calls`，框架负责 schema、模型可并行调多个工具）。两者共用同一份 `OpsTool` 定义：`ToolRegistry.asToolCallbacks()` 把 `OpsTool` 适配成 `ToolCallback`，一种工具定义，两种协议使用。`POST /api/agent/diagnose?engine=react|fc` 切换（默认 react），`GET /api/agent/engines` 列出可用引擎。
+
+**⑧ 检索三模式：keyword / vector / hybrid，用评测集说话**
+
+`/api/rag/search` 支持 `mode=keyword`（Jieba 分词 + 加权打分 + 覆盖度加成）、`mode=vector`（通义 embedding + Redis Stack HNSW）、`mode=hybrid`（两路 RRF 融合）。20 题评测集（`eval/`）支持三模式对照：实测 6 篇文档的小库上 keyword 已接近上限，向量检索没有带来 B 档提升且平均耗时从 9ms 涨到 132ms（在线 embedding 调用）——这是"先度量再改架构"的证据。向量不可用时自动回退 keyword。
 
 ---
 
@@ -192,12 +200,14 @@ curl "...?token=demo-token-123"
 
 | 接口 | 方法 | 说明 |
 |---|---|---|
-| `/api/agent/diagnose` | POST | **核心接口**：自然语言提问 → 诊断报告 + 完整推理轨迹 |
-| `/api/agent/diagnose/stream` | POST | 同上，**SSE 流式返回**（边推理边推送） |
+| `/api/agent/diagnose` | POST | **核心接口**：自然语言提问 → 诊断报告 + 完整推理轨迹；`?engine=react\|fc` 切换引擎（默认 react） |
+| `/api/agent/diagnose/stream` | POST | 同上，**SSE 流式返回**（边推理边推送），同样支持 `?engine=` |
+| `/api/agent/engines` | GET | 列出已注册的诊断引擎：`["fc","react"]` |
 | `/api/agent/tools` | GET | 查看智能体已注册的工具（工具注册表可视化） |
 | `/api/agent/tools/{name}/invoke` | POST | **单独执行工具**（不调用大模型，用于验证 Feign 链路） |
 | `/api/logs/search` | POST | 日志检索（服务名 / 级别 / 关键字 / 时间窗口） |
-| `/api/rag/search` | POST | 知识库检索（故障关键词 → 结构化文档 + 命中片段） |
+| `/api/rag/search` | POST | 知识库三模式检索：`query` + `mode=keyword\|vector\|hybrid` → 结构化文档 + 命中片段 |
+| `/api/rag/reindex` | POST | 重建向量索引（启动时自动建一次，也可手动触发） |
 
 **调用示例**
 
@@ -218,6 +228,18 @@ curl -X POST http://127.0.0.1:8080/api/agent/tools/search_logs/invoke \
 curl -N -X POST "http://127.0.0.1:8080/api/agent/diagnose/stream?token=demo-token-123" \
   -H "Content-Type: application/json" \
   -d '{"conversationId":"demo-002","question":"短链接服务为什么大量 500？"}'
+
+# 4. 原生 Function Calling 引擎（与 ReAct 并列：同一套工具，不同协议）
+curl -X POST "http://127.0.0.1:8080/api/agent/diagnose?engine=fc" \
+  -H "Authorization: Bearer demo-token-123" \
+  -H "Content-Type: application/json" \
+  -d '{"conversationId":"demo-003","question":"帮我查短链接服务最近5分钟报错，定位根因"}'
+
+# 5. 知识库三模式检索
+curl -X POST "http://127.0.0.1:8080/api/rag/search" \
+  -H "Authorization: Bearer demo-token-123" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"连接池 超时","mode":"hybrid","limit":3}'
 ```
 
 **SSE 事件格式**
@@ -268,14 +290,17 @@ agent_cloud/
 ├── agent-core/                 8081  智能体核心
 │   └── src/main/java/.../core/
 │       ├── agent/ReActAgent.java       ★ ReAct 主循环（项目最核心的类）
+│       ├── agent/FcAgent.java          原生 Function Calling 引擎（与 ReAct 并列）
+│       ├── agent/DiagnosisEngine.java  诊断引擎接口（react / fc 的统一面）
 │       ├── agent/ToolRegistry.java     工具注册表
 │       ├── agent/OpsTool.java          工具抽象接口（扩展点）
+│       ├── agent/OpsToolCallback.java  工具适配为 Spring AI ToolCallback
 │       ├── tool/                       两个工具实现
 │       ├── feign/                      Feign 客户端（服务发现远程调用）
 │       ├── memory/ConversationMemory   对话记忆
 │       └── controller/AgentController  4 个对外接口（含 SSE）
 ├── log-service/                8082  日志检索（Mock ES，可平替真实 ES）
-├── rag-service/                8083  知识库检索（关键词召回 + 打分 + 片段抽取）
+├── rag-service/                8083  知识库检索（keyword / vector / hybrid 三模式）
 ├── scripts/                          demo.ps1 / demo.cmd 端到端演示脚本
 └── tools/mock-llm/                   离线 Mock 大模型（零成本排练）
 ```
@@ -290,8 +315,10 @@ agent_cloud/
 | Spring Cloud | 2025.0.0 |
 | Spring Cloud Alibaba | 2025.0.0.0 |
 | Spring AI | 1.1.2（`spring-ai-starter-model-openai`） |
-| Nacos | 3.0.3（服务端 + 客户端） |
+| Nacos | Server 3.2.4（本地实测；客户端由 SCA 2025.0.0.0 管理） |
 | 大模型 | DeepSeek `deepseek-flash`（OpenAI 兼容协议） |
+| Embedding | 通义 `qwen3.7-text-embedding`（dim 2048，OpenAI 兼容协议） |
+| 向量库 | Redis Stack（RediSearch HNSW，`spring-ai-starter-vector-store-redis` 1.1.2） |
 | 数据库 | MySQL 8（生产路径）/ H2 内存库（演示兜底） |
 | JDK | 编译目标 21 |
 
@@ -312,6 +339,9 @@ agent_cloud/
 | SSE token 事件数 | 2127 个 / 累计 4431 字符 |
 | 限流（桶容量 10、每秒补 5） | 连续 14 个请求 → 放行 10、429 拒绝 4；间隔 3 秒后恢复放行 10 |
 | 四个服务启动耗时 | 每个 3~4 秒 |
+| FC 引擎（同步，真实 DeepSeek） | 6 轮 / 13 次工具调用（原生并行）/ 33.4s / 报告 8117 字 |
+| ReAct 引擎（同步，同一问题） | 6 轮 / 6 次工具调用 / 16.3s / 报告 4664 字 |
+| 检索三模式（20 题 · B 档用户原句） | keyword hit@1 93.8% / 9.1ms；vector 93.8% / 132.2ms；hybrid 93.8% / 144.4ms（A 档均 100%） |
 
 ---
 
@@ -323,8 +353,8 @@ agent_cloud/
 - [ ] **对话记忆在 JVM 内存里**，水平扩容后会话会漂移 → 换 Redis（`ConversationMemory` 接口已隔离）
 - [ ] **缺少可观测性**：只有日志，没有 token 消耗 / 工具成功率 / P99 指标 → 接 Micrometer + SkyWalking
 - [ ] **只有 Feign 超时，没有熔断降级** → 接 Resilience4j/Sentinel，下游挂掉时降级成"工具不可用"的 Observation
-- [ ] **知识库用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈 → ES(IK 分词) + 向量混合检索 + Rerank
-- [ ] **没有效果评估体系** → 构造 20~30 个标准故障场景做回归用例集，量化"工具选择正确率 / 根因命中率 / 报告采纳率"
+- [ ] **关键词召回用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈（已加向量 + 混合检索，仍缺 Rerank / ES）
+- [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟），支持三模式对照 → 待补：e2e react vs fc 对照基线、真实 ELK 数据、token 成本统计
 - [ ] **没有契约测试** → 服务间靠 JSON 字段约定，生产应上 Spring Cloud Contract 或 OpenAPI 生成代码
 
 ---
@@ -362,7 +392,7 @@ agent_cloud/
 
 为了保持"学习演示项目"的简洁性，以下**刻意没有引入**（都已想清楚替代方案）：
 
-Mock ES 而非真 ELK · 关键词检索而非向量库 · 内存记忆而非 Redis ·
+Mock ES 而非真 ELK · 向量检索走 Redis Stack（可关闭，失败回退关键词）· 内存记忆而非 Redis ·
 自研令牌桶而非 Sentinel · 无分布式事务（链路全只读）· 无 Seata/RocketMQ/MyBatis。
 
 **"知道自己没做什么、以及为什么不做"，和"做了什么"同样重要。**

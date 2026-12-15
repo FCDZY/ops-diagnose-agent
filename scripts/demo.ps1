@@ -13,9 +13,10 @@
       4. 网关限流                      —— 突发请求触发 429 + Retry-After
       5. 工具链路自检（不花 token）    —— 经网关执行工具，证明 Feign + Nacos/直连链路通
       6. 服务直连路由                  —— 经网关直接访问 log-service / rag-service
-      7. ReAct 智能诊断（同步）        —— 真实大模型多轮推理，打印完整推理轨迹 + 诊断报告
-      8. ReAct 流式诊断（SSE）         —— 打字机效果，实时展示智能体"边想边说"
+      7. 智能诊断（同步）              —— 真实大模型多轮推理，打印完整推理轨迹 + 诊断报告
+      8. 流式诊断（SSE）               —— 打字机效果，实时展示智能体"边想边说"
       9. 多轮对话记忆                  —— 同一 conversationId 追问，验证上下文记忆
+         （7~9 默认走手写 ReAct 引擎；加 -Engine fc 走原生 Function Calling 引擎，同一套工具与 trace）
 
 .PARAMETER Mode
     quick（默认）= 零外部依赖：log/rag/agent-core 用 http 直连 + rag 用 H2 内存库，
@@ -28,6 +29,10 @@
     mock        = 启动内置 Mock 大模型（tools/mock-llm，零成本、可离线、结果确定），
                   完整 ReAct 流程 + SSE 流式照跑，适合排练和排查问题。
     skip        = 跳过第 7~9 步（不调用任何大模型）。
+
+.PARAMETER Engine
+    react（默认）= 手写 ReAct 循环（文本协议，推理轨迹可审计）。
+    fc           = 原生 Function Calling 引擎（模型返回 tool_calls，循环仍由 FcAgent 控制）。
 
 .PARAMETER Build
     强制先执行 mvn clean package。若发现 jar 不存在，脚本会自动构建。
@@ -84,6 +89,9 @@ param(
 
     [ValidateSet('real', 'mock', 'skip')]
     [string]$Llm = 'real',
+
+    [ValidateSet('react', 'fc')]
+    [string]$Engine = 'react',
 
     [switch]$Build,
     [switch]$SkipInfra,
@@ -543,12 +551,12 @@ function Demo-Step5-6-ToolChain {
 }
 
 function Demo-Step7-SyncDiagnose {
-    Write-Step 7 'ReAct 智能诊断（同步接口，完整推理轨迹）'
+    Write-Step 7 "智能诊断（同步接口，引擎 $Engine，完整推理轨迹）"
     $question = '帮我查短链接服务最近5分钟报错，定位根因'
     Write-Host "  提问: $question" -ForegroundColor White
     Write-Info '大模型正在多轮推理（每轮真实调用一次，通常 3~4 轮，请稍候）...'
 
-    $body = @{ conversationId = 'demo-001'; question = $question } | ConvertTo-Json -Compress
+    $body = @{ conversationId = 'demo-001'; question = $question; engine = $Engine } | ConvertTo-Json -Compress
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-Api -Method Post -Url "$GatewayUrl/api/agent/diagnose" -Token $DemoToken -Body $body
     $sw.Stop()
@@ -576,12 +584,12 @@ function Demo-Step7-SyncDiagnose {
 }
 
 function Demo-Step8-SseDiagnose {
-    Write-Step 8 'ReAct 流式诊断（SSE，打字机效果）'
+    Write-Step 8 "流式诊断（SSE，打字机效果，引擎 $Engine）"
     Write-Info '注意观察：事件是"逐条到达"的，不是等全部算完才一起返回'
-    $body = @{ conversationId = 'demo-002'; question = '短链接服务为什么大量 500？' } | ConvertTo-Json -Compress
+    $body = @{ conversationId = 'demo-002'; question = '短链接服务为什么大量 500？'; engine = $Engine } | ConvertTo-Json -Compress
 
     $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post,
-        "$GatewayUrl/api/agent/diagnose/stream?token=$DemoToken")
+        "$GatewayUrl/api/agent/diagnose/stream?token=$DemoToken&engine=$Engine")
     $req.Content = New-Object System.Net.Http.StringContent($body, [System.Text.Encoding]::UTF8, 'application/json')
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -647,8 +655,8 @@ function Demo-Step8-SseDiagnose {
 }
 
 function Demo-Step9-Memory {
-    Write-Step 9 '多轮对话记忆（同一个 conversationId 追问）'
-    $body = @{ conversationId = 'demo-001'; question = '那按你的建议，我现在第一步应该先做什么？' } | ConvertTo-Json -Compress
+    Write-Step 9 "多轮对话记忆（引擎 $Engine，同一个 conversationId 追问）"
+    $body = @{ conversationId = 'demo-001'; question = '那按你的建议，我现在第一步应该先做什么？'; engine = $Engine } | ConvertTo-Json -Compress
     Write-Host '  提问: 那按你的建议，我现在第一步应该先做什么？（省略了主语，必须依赖上一轮记忆）' -ForegroundColor White
 
     $r = Invoke-Api -Method Post -Url "$GatewayUrl/api/agent/diagnose" -Token $DemoToken -Body $body
@@ -672,6 +680,7 @@ try {
     Write-Host "  仓库根目录 : $RepoRoot"
     Write-Host "  运行模式   : $Mode  ($(if ($Mode -eq 'quick') { 'http 直连 + H2，零外部依赖' } else { 'Nacos 服务发现 + MySQL' }))"
     Write-Host "  大模型     : $Llm"
+    Write-Host "  引擎       : $Engine"
     Write-Host "  PowerShell : $($PSVersionTable.PSVersion)"
     if ($Stop) { Stop-DemoServices; return }
 
