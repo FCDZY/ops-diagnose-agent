@@ -62,6 +62,22 @@ public class SearchLogsTool implements OpsTool {
     }
 
     @Override
+    public String inputSchema() {
+        return """
+                {
+                  "type": "object",
+                  "properties": {
+                    "serviceName": {"type": "string", "description": "被监控的服务名，默认 shortlink-service"},
+                    "level": {"type": "string", "enum": ["ERROR", "WARN", "INFO", "DEBUG"], "description": "日志级别；不传表示不过滤"},
+                    "keyword": {"type": "string", "description": "按日志正文关键字过滤，可选"},
+                    "minutes": {"type": "integer", "description": "最近多少分钟，默认 5"},
+                    "limit": {"type": "integer", "description": "最多返回多少条，默认 10"}
+                  }
+                }
+                """;
+    }
+
+    @Override
     public String execute(String actionInput) {
         LogQueryRequest request = parseRequest(actionInput);
         // ★ 这一行就是"工具调用 -> 微服务远程调用"的连接点：

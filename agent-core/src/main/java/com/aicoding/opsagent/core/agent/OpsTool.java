@@ -24,6 +24,15 @@ public interface OpsTool {
     String inputExample();
 
     /**
+     * 入参的 JSON Schema（原生 Function Calling 用）。
+     *
+     * <p>手写 ReAct 引擎用 {@link #inputExample()} 让模型“看示例学格式”；
+     * Function Calling 引擎则把这段 JSON Schema 作为 tools 协议的一部分发给模型，
+     * 由模型服务端校验参数类型。同一个工具定义因此可以同时服务两种协议。
+     */
+    String inputSchema();
+
+    /**
      * 执行工具。
      *
      * @param actionInput 大模型给出的 actionInput，是原始 JSON 字符串（可能缺字段、可能多字段）

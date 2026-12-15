@@ -20,6 +20,8 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * ReAct 智能体核心 —— 本项目最核心的一个类。
@@ -71,7 +73,7 @@ import java.util.concurrent.CancellationException;
  * 否则下一轮模型会失忆，永远在原地打转。
  */
 @Component
-public class ReActAgent {
+public class ReActAgent implements DiagnosisEngine {
 
     private static final Logger log = LoggerFactory.getLogger(ReActAgent.class);
 
@@ -85,6 +87,11 @@ public class ReActAgent {
 
     /** ReAct 最大轮次，来自 application.yml 的 ops-agent.react.max-steps */
     private final int maxSteps;
+
+    @Override
+    public String name() {
+        return "react";
+    }
 
     public ReActAgent(ChatModel chatModel,
                       ToolRegistry toolRegistry,
@@ -333,12 +340,86 @@ public class ReActAgent {
                         node.get("actionInput"),
                         textValue(node, "finalAnswer"));
             } catch (Exception e) {
-                log.warn("模型输出不是合法 JSON，降级为最终答案处理。原文片段: {}",
-                        json.length() > 200 ? json.substring(0, 200) + "…" : json);
+                String snippet = json.length() > 200 ? json.substring(0, 200) + "…" : json;
+                log.warn("模型输出不是合法 JSON，尝试宽松解析。原文片段: {}", snippet);
+                LlmAction lenient = parseLenient(json);
+                if (lenient != null) {
+                    return lenient;
+                }
+                log.warn("宽松解析也失败，降级为最终答案处理。原文片段: {}", snippet);
             }
         }
         // 降级：模型直接输出了一篇报告（没按 JSON 格式来）
         return LlmAction.ofFinalAnswer("模型未按 JSON 格式输出，已将其内容直接作为诊断结论", raw);
+    }
+
+    /**
+     * 宽松解析（兜底）：模型偶尔会在 thought 里写出<b>未转义的英文双引号</b>，
+     * 例如 {@code "thought":"现在针对"数据库连接池 超时"检索知识库","action":"search_knowledge"}，
+     * 这会让整段 JSON 不合法（JSON 字符串里的双引号必须转义成 \"）。
+     * 由于这一轮本质上仍然是“调用工具”，直接降级成最终答案会把原始 JSON 当报告返回给用户，
+     * 所以这里用正则把关键字段抠出来：
+     * <ul>
+     *   <li>{@code action}：{"action":"xxx"} 的值（工具名不会有引号，直接匹配）；</li>
+     *   <li>{@code actionInput}：找到 "actionInput" 后的第一个 {，按花括号配对切出来再按正常 JSON 解析；</li>
+     *   <li>{@code thought}/{@code finalAnswer}：从字段值开头一直截到下一个已知字段名前（因为值里可能含引号）。</li>
+     * </ul>
+     * 抠不出 action 或 finalAnswer（至少一个）就返回 null，让调用方继续走整体降级。
+     */
+    private LlmAction parseLenient(String json) {
+        String action = regexField(json, "\"action\"\\s*:\\s*\"([^\"]*)\"", 1);
+        String finalAnswer = regexField(json, "\"finalAnswer\"\\s*:\\s*\"(.*)\"\\s*\\}\\s*$", 1);
+        String thought = regexField(json, "\"thought\"\\s*:\\s*\"(.*?)\"\\s*,\\s*\"(?:action|finalAnswer)\"", 1);
+        if (action == null && finalAnswer == null) {
+            return null;
+        }
+        return new LlmAction(thought == null ? "" : thought, action, extractActionInput(json), finalAnswer);
+    }
+
+    private String regexField(String text, String regex, int group) {
+        Matcher matcher = Pattern.compile(regex, Pattern.DOTALL).matcher(text);
+        return matcher.find() ? matcher.group(group) : null;
+    }
+
+    /** 从宽松 JSON 里按花括号配对切出 actionInput 对象（这一段本身通常是合法 JSON） */
+    private JsonNode extractActionInput(String json) {
+        int idx = json.indexOf("\"actionInput\"");
+        int brace = idx < 0 ? -1 : json.indexOf('{', idx);
+        if (brace < 0) {
+            return null;
+        }
+        int depth = 0;
+        boolean inString = false;
+        boolean escape = false;
+        for (int i = brace; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (inString) {
+                if (escape) {
+                    escape = false;
+                } else if (c == '\\') {
+                    escape = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    try {
+                        return objectMapper.readTree(json.substring(brace, i + 1));
+                    } catch (Exception e) {
+                        log.warn("actionInput 宽松解析失败: {}", e.getMessage());
+                        return null;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /**

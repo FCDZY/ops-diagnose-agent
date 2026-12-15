@@ -2,6 +2,7 @@ package com.aicoding.opsagent.core.agent;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.ai.tool.ToolCallback;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -95,5 +96,16 @@ public class ToolRegistry {
                     .append('\n');
         }
         return sb.toString();
+    }
+
+    /**
+     * 把注册表里的工具翻译成 Spring AI 的 {@link ToolCallback}（原生 Function Calling 的 tools 协议用）。
+     * 手写 ReAct 用 {@link #describeAll()} 的提示词版本，两条链路共用同一份 {@link OpsTool} 定义。
+     */
+    public List<ToolCallback> asToolCallbacks() {
+        return tools.values().stream()
+                .map(OpsToolCallback::new)
+                .map(callback -> (ToolCallback) callback)
+                .toList();
     }
 }

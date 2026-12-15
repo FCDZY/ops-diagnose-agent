@@ -1,7 +1,7 @@
 package com.aicoding.opsagent.core.controller;
 
 import com.aicoding.opsagent.core.agent.AgentEventSink;
-import com.aicoding.opsagent.core.agent.ReActAgent;
+import com.aicoding.opsagent.core.agent.DiagnosisEngine;
 import com.aicoding.opsagent.core.agent.ToolRegistry;
 import com.aicoding.opsagent.core.dto.DiagnoseRequest;
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
@@ -17,6 +17,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
@@ -24,13 +25,15 @@ import reactor.core.scheduler.Schedulers;
 
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * 智能体对外接口。
  *
  * <pre>
- * POST /api/agent/diagnose                    自然语言提问 -> ReAct 诊断 -> 报告 + 推理轨迹（同步）
+ * POST /api/agent/diagnose                    自然语言提问 -> 诊断 -> 报告 + 推理轨迹（同步，?engine=react|fc）
  * POST /api/agent/diagnose/stream             同上，但以 SSE 流式返回（网关已配好透传）
+ * GET  /api/agent/engines                     查看可用的诊断引擎（react=手写 ReAct，fc=原生 Function Calling）
  * GET  /api/agent/tools                       查看当前注册了哪些工具
  * POST /api/agent/tools/{name}/invoke         脱离大模型单独执行某个工具（联调神器）
  * </pre>
@@ -41,12 +44,14 @@ public class AgentController {
 
     private static final Logger log = LoggerFactory.getLogger(AgentController.class);
 
-    private final ReActAgent reActAgent;
+    /** 所有诊断引擎按 name() 建索引（Spring 注入 List<DiagnosisEngine>，React/Fc 各一个） */
+    private final Map<String, DiagnosisEngine> engines;
     private final ToolRegistry toolRegistry;
     private final ObjectMapper objectMapper;
 
-    public AgentController(ReActAgent reActAgent, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
-        this.reActAgent = reActAgent;
+    public AgentController(List<DiagnosisEngine> engineList, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
+        this.engines = engineList.stream()
+                .collect(Collectors.toMap(DiagnosisEngine::name, engine -> engine));
         this.toolRegistry = toolRegistry;
         this.objectMapper = objectMapper;
     }
@@ -62,20 +67,26 @@ public class AgentController {
      * </pre>
      */
     @PostMapping("/diagnose")
-    public DiagnoseResponse diagnose(@RequestBody DiagnoseRequest request) {
+    public DiagnoseResponse diagnose(@RequestBody DiagnoseRequest request,
+                                     @RequestParam(value = "engine", defaultValue = "react") String engineName) {
         if (request == null || request.question() == null || request.question().isBlank()) {
             // 即使参数不合法，也返回结构完整的 DiagnoseResponse，
             // 调用方（以及以后接的前端）只处理一种响应结构，不用再区分错误格式
             return new DiagnoseResponse(request == null ? null : request.conversationId(),
                     null, "ERROR", "question 不能为空，请传入自然语言运维提问。", 0, 0L, List.of());
         }
+        DiagnosisEngine engine = engines.get(engineName);
+        if (engine == null) {
+            return new DiagnoseResponse(request.conversationId(), request.question(), "ERROR",
+                    "未知的 engine: " + engineName + "。可选值：" + engines.keySet(), 0, 0L, List.of());
+        }
 
-        log.info("收到诊断请求: conversationId={}, question={}",
-                request.conversationId(), request.question());
+        log.info("收到诊断请求: conversationId={}, engine={}, question={}",
+                request.conversationId(), engineName, request.question());
         long begin = System.currentTimeMillis();
 
         try {
-            DiagnoseResponse response = reActAgent.diagnose(request.conversationId(), request.question());
+            DiagnoseResponse response = engine.diagnose(request.conversationId(), request.question());
             log.info("诊断完成: status={}, 轮次={}, 总耗时={}ms",
                     response.status(), response.steps(), response.elapsedMs());
             return response;
@@ -118,20 +129,27 @@ public class AgentController {
      * </ol>
      */
     @PostMapping(value = "/diagnose/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<ServerSentEvent<String>> diagnoseStream(@RequestBody DiagnoseRequest request) {
+    public Flux<ServerSentEvent<String>> diagnoseStream(@RequestBody DiagnoseRequest request,
+                                                        @RequestParam(value = "engine", defaultValue = "react") String engineName) {
         String conversationId = request == null ? null : request.conversationId();
         String question = request == null ? null : request.question();
 
         if (question == null || question.isBlank()) {
             return Flux.just(event("error", "{\"message\":\"question 不能为空\"}"));
         }
+        DiagnosisEngine engine = engines.get(engineName);
+        if (engine == null) {
+            return Flux.just(event("error",
+                    toJson(Map.of("message", "未知的 engine: " + engineName + "。可选值：" + engines.keySet()))));
+        }
 
-        log.info("收到流式诊断请求: conversationId={}, question={}", conversationId, question);
+        log.info("收到流式诊断请求: conversationId={}, engine={}, question={}",
+                conversationId, engineName, question);
 
         // Flux.create：由我们自己控制什么时候往下游推数据（适合把阻塞式逻辑桥接成响应式流）
         return Flux.create(sink -> Schedulers.boundedElastic().schedule(() -> {
             try {
-                reActAgent.diagnoseStream(conversationId, question, new SseEventSink(sink));
+                engine.diagnoseStream(conversationId, question, new SseEventSink(sink));
                 if (!sink.isCancelled()) {
                     sink.complete();     // 正常结束，SSE 连接关闭
                 }
@@ -151,6 +169,12 @@ public class AgentController {
         return toolRegistry.all().stream()
                 .map(tool -> new ToolInfo(tool.name(), tool.description(), tool.inputExample()))
                 .toList();
+    }
+
+    /** 查看可用的诊断引擎：react=手写 ReAct（文本 JSON 协议），fc=原生 Function Calling（tools 协议） */
+    @GetMapping("/engines")
+    public List<String> engines() {
+        return engines.keySet().stream().sorted().toList();
     }
 
     /**

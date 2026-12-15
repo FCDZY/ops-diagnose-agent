@@ -49,12 +49,27 @@ public class SearchKnowledgeTool implements OpsTool {
     public String description() {
         return "检索运维知识库，获取已知故障的标准处置方案（故障现象、根因分析、解决步骤）。"
                 + "当已经从日志里看出异常现象、需要判断根因和给出处理建议时使用。"
-                + "查询词请用简短的故障术语，多个词用空格分隔，例如：数据库连接池 超时、Redis 超时、Full GC。";
+                + "查询词请用简短的故障术语，多个词用空格分隔，例如：连接池 超时、Redis 超时、Full GC。";
     }
 
     @Override
     public String inputExample() {
-        return "{\"query\":\"数据库连接池 超时\",\"limit\":3}";
+        return "{\"query\":\"连接池 超时\",\"limit\":3}";
+    }
+
+    @Override
+    public String inputSchema() {
+        return """
+                {
+                  "type": "object",
+                  "properties": {
+        "query": {"type": "string", "description": "故障关键词，多个词用空格分隔，例如：连接池 超时"},
+                    "category": {"type": "string", "description": "知识库分类，可选，例如：数据库、缓存、应用、JVM"},
+                    "limit": {"type": "integer", "description": "最多返回几篇文档，默认 3"}
+                  },
+                  "required": ["query"]
+                }
+                """;
     }
 
     @Override
