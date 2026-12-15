@@ -5,6 +5,7 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -122,5 +123,24 @@ public class KnowledgeRepository {
     public int count() {
         Integer total = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM ops_knowledge", Integer.class);
         return total == null ? 0 : total;
+    }
+
+    /** 全量文档：向量索引重建时用（演示库只有 6 篇，直接全量读毫无压力） */
+    public List<KnowledgeRow> findAll() {
+        return jdbcTemplate.query("SELECT " + COLUMNS + " FROM ops_knowledge ORDER BY id", ROW_MAPPER);
+    }
+
+    /**
+     * 按 id 批量查文档：向量检索只返回文档 id（外加一个相似度分数），
+     * 需要回查 MySQL 拿到标题/现象/根因/方案这些完整字段，拼成 KnowledgeDoc 返回给 Agent。
+     */
+    public List<KnowledgeRow> findByIds(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            return List.of();
+        }
+        String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
+        return jdbcTemplate.query(
+                "SELECT " + COLUMNS + " FROM ops_knowledge WHERE id IN (" + placeholders + ")",
+                ROW_MAPPER, ids.toArray());
     }
 }

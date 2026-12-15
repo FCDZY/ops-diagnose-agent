@@ -28,3 +28,22 @@ spring:
     init:
       mode: always
       encoding: UTF-8
+
+  # H2 演示模式不连 Redis、不调 Embedding：关掉 embedding 模型自动装配，
+  # 这样 VectorStore Bean 不会被创建，KnowledgeVectorService 自动回退为关键词检索。
+  ai:
+    model:
+      chat: none
+      embedding: none
+      audio:
+        speech: none
+        transcription: none
+      image: none
+      moderation: none
+
+  # Spring AI 1.1.2 的 RedisVectorStoreAutoConfiguration 没有对 EmbeddingModel 做条件判断，
+  # 缺少 Embedding 模型时会直接启动失败（"required a bean of type EmbeddingModel"），
+  # 所以 h2 模式下把这个自动配置排除掉：不创建 VectorStore Bean，检索自动回退为关键词。
+  autoconfigure:
+    exclude:
+      - org.springframework.ai.vectorstore.redis.autoconfigure.RedisVectorStoreAutoConfiguration

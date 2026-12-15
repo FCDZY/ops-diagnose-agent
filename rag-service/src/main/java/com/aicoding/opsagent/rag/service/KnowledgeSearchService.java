@@ -4,29 +4,42 @@ import com.aicoding.opsagent.rag.dto.KnowledgeDoc;
 import com.aicoding.opsagent.rag.dto.KnowledgeQueryRequest;
 import com.aicoding.opsagent.rag.dto.KnowledgeSearchResult;
 import com.aicoding.opsagent.rag.repository.KnowledgeRepository;
+import com.huaban.analysis.jieba.JiebaSegmenter;
 import org.springframework.stereotype.Service;
 
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * 知识库检索业务层：把"粗召回"的结果变成"按相关度排序的文档 + 命中片段"。
+ * 知识库检索业务层：支持三种检索模式（P2）。
  *
- * <p>整条链路（面试按这个顺序讲就行）：
  * <pre>
- *   1. 分词     query "数据库连接池 超时"        -> ["数据库连接池", "超时"]
- *   2. 粗召回   SQL LIKE 捞候选（可能 3~5 篇）    -> List&lt;KnowledgeRow&gt;
- *   3. 打分     标题命中权重 5、关键词 3、现象/根因 2、方案 1，累加
- *   4. 片段     找到关键词在正文里的位置，截前后各 60 字作为"命中证据"
- *   5. 截断     按分数倒序取 topK（默认 3），防止把模型上下文撑爆
+ *   keyword —— 关键词粗召回 + 加权打分（P0 就有的基线实现）
+ *   vector  —— 整句 Embedding + Redis Stack 向量 KNN 检索
+ *   hybrid  —— 关键词 + 向量两路召回，用 RRF（倒数排名融合）合并排序
  * </pre>
  *
- * <p>为什么评分要做在 Java 而不是 SQL 里？
- * 因为"标题权重高于正文"这种规则属于业务语义，写进 SQL 会变成一坨
- * CASE WHEN 难以维护；而候选集已经被粗召回压到很小（几篇），Java 里打分成本可以忽略。
- * 这是典型的"数据库做它擅长的集合过滤，应用层做业务规则"的分工。
+ * <p>为什么三种都要实现，而不是直接上混合检索？
+ * 面试里"为什么要做混合检索"是必问题，但张嘴说"混合更好"没有说服力。
+ * 把 keyword / vector / hybrid 做成同一套 HTTP 接口下的一个 mode 参数，
+ * 同一份 20 题评测集跑三遍，答案就在报告里——这就是工程化对比。
+ *
+ * <p>分词为什么用 jieba？
+ * 中文没有空格，关键词检索必须切词。不引入分词器就只能靠模型给"已经拆好的词"，
+ * 那样 B 档（拿用户原句直接检索）会大面积漏召回（实测 hit@1 只有 81.3%）。
+ * 引入 jieba 后同一个查询 "连接池超时是怎么回事" 能切出 ["连接池", "超时", "回事"]，
+ * B 档 hit@1 直接到 93.8%，多花的只是一个本地 jar 依赖，没有任何外部服务。
+ * （更彻底的做法是换 ES/MySQL 全文索引，本项目文档量小，BM25 和向量库都是"以后再说"）
+ *
+ * <p>为什么打分要做在 Java 而不是 SQL 里？
+ * "标题权重高于正文"这种规则属于业务语义，写进 SQL 会变成一坨 CASE WHEN 难以维护；
+ * 候选集已经被粗召回压到很小（几篇），Java 里打分成本可以忽略。
+ * 这是典型的"数据库做集合过滤，应用层做业务规则"的分工。
  */
 @Service
 public class KnowledgeSearchService {
@@ -65,10 +78,26 @@ public class KnowledgeSearchService {
      */
     private static final int COVERAGE_BONUS = 10;
 
-    private final KnowledgeRepository knowledgeRepository;
+    /**
+     * RRF 融合的平滑常数（Reciprocal Rank Fusion）。
+     * 经验值 60：分母变大后排名靠后的文档分数差异变小，避免某一侧检索单方面主导；
+     * RRF 只关心"排名"不关心"原始分数量纲"，所以关键词分数和向量相似度可以放心合并。
+     */
+    private static final int RRF_K = 60;
 
-    public KnowledgeSearchService(KnowledgeRepository knowledgeRepository) {
+    private static final JiebaSegmenter SEGMENTER = new JiebaSegmenter();
+
+    public static final String MODE_KEYWORD = "keyword";
+    public static final String MODE_VECTOR = "vector";
+    public static final String MODE_HYBRID = "hybrid";
+
+    private final KnowledgeRepository knowledgeRepository;
+    private final KnowledgeVectorService knowledgeVectorService;
+
+    public KnowledgeSearchService(KnowledgeRepository knowledgeRepository,
+                                  KnowledgeVectorService knowledgeVectorService) {
         this.knowledgeRepository = knowledgeRepository;
+        this.knowledgeVectorService = knowledgeVectorService;
     }
 
     public KnowledgeSearchResult search(KnowledgeQueryRequest request) {
@@ -76,42 +105,182 @@ public class KnowledgeSearchService {
 
         String query = request == null ? null : request.query();
         String category = request == null ? null : request.category();
+        String mode = normalizeMode(request == null ? null : request.mode());
+        int limit = (request != null && request.limit() != null && request.limit() > 0)
+                ? Math.min(request.limit(), MAX_LIMIT) : DEFAULT_LIMIT;
         List<String> terms = splitTerms(query);
 
-        // ---------- 边界：没给关键词就没法检索，直接告诉 Agent 该怎么传 ----------
+        // ---------- 边界：没给关键词就没法检索 ----------
         if (terms.isEmpty()) {
-            return new KnowledgeSearchResult(query, List.of(), 0,
+            return new KnowledgeSearchResult(query, mode, List.of(), 0,
                     System.currentTimeMillis() - begin,
-                    "query 不能为空。请传入故障关键词，例如：数据库连接池 超时 / HikariPool / Redis 超时 / Full GC。"
+                    "query 不能为空。请传入故障关键词，例如：连接池 超时 / HikariPool / Redis 超时 / Full GC。"
                             + "知识库现有分类：" + knowledgeRepository.listCategories(),
                     List.of());
         }
 
-        // ---------- 1. 粗召回 ----------
+        return switch (mode) {
+            case MODE_VECTOR -> searchVector(query, terms, category, limit, begin);
+            case MODE_HYBRID -> searchHybrid(query, terms, category, limit, begin);
+            default -> searchKeyword(query, mode, terms, category, limit, begin);
+        };
+    }
+
+    // ==================== keyword：关键词召回 + 加权打分 ====================
+
+    private KnowledgeSearchResult searchKeyword(String query, String mode, List<String> terms,
+                                                String category, int limit, long begin) {
         List<KnowledgeRepository.KnowledgeRow> candidates =
                 knowledgeRepository.coarseRecall(terms, category, RECALL_ROW_LIMIT);
 
-        // ---------- 2~4. 打分 + 片段 + 排序截断 ----------
-        int limit = (request.limit() != null && request.limit() > 0)
-                ? Math.min(request.limit(), MAX_LIMIT) : DEFAULT_LIMIT;
-
         List<KnowledgeDoc> docs = candidates.stream()
-                .map(row -> toDoc(row, terms))
-                .filter(doc -> doc.score() > 0)                  // 理论上粗召回出来的都 >0，兜个底
+                .map(row -> toDoc(row, terms, score(row, terms)))
+                .filter(doc -> doc.score() > 0)
                 .sorted(Comparator.comparingInt(KnowledgeDoc::score).reversed())
                 .limit(limit)
                 .toList();
 
         long tookMs = System.currentTimeMillis() - begin;
-        return new KnowledgeSearchResult(query, terms, docs.size(), tookMs, buildTip(docs), docs);
+        return new KnowledgeSearchResult(query, mode, terms, docs.size(), tookMs, buildTip(docs), docs);
     }
 
-    /** 行对象 -> 对外文档对象：这一步算 score 和 snippet */
-    private KnowledgeDoc toDoc(KnowledgeRepository.KnowledgeRow row, List<String> terms) {
+    // ==================== vector：整句 Embedding + Redis 向量检索 ====================
+
+    private KnowledgeSearchResult searchVector(String query, List<String> terms,
+                                               String category, int limit, long begin) {
+        if (!knowledgeVectorService.available()) {
+            return fallbackToKeyword(query, MODE_VECTOR, terms, category, limit, begin);
+        }
+
+        // 多取一些候选：Redis 向量库这边没有按 category 过滤（metadata 没进过滤条件），
+        // 回查 MySQL 后在 Java 层过滤分类，所以候选数乘 4。
+        List<KnowledgeVectorService.VectorHit> hits =
+                knowledgeVectorService.search(query, Math.max(limit * 4, 10));
+
+        Map<Long, KnowledgeRepository.KnowledgeRow> rowMap = new HashMap<>();
+        for (KnowledgeRepository.KnowledgeRow row :
+                knowledgeRepository.findByIds(hits.stream().map(KnowledgeVectorService.VectorHit::docId).toList())) {
+            rowMap.put(row.id(), row);
+        }
+
+        List<KnowledgeDoc> docs = new ArrayList<>();
+        for (KnowledgeVectorService.VectorHit hit : hits) {
+            KnowledgeRepository.KnowledgeRow row = rowMap.get(hit.docId());
+            if (row == null) {
+                continue;
+            }
+            if (category != null && !category.isBlank() && !category.equals(row.category())) {
+                continue;
+            }
+            // 向量相似度 0~1 转成整数分，复用 KnowledgeDoc 的 int score 字段
+            int intScore = (int) Math.round(hit.similarity() * 1000);
+            docs.add(toDoc(row, terms, intScore));
+            if (docs.size() >= limit) {
+                break;
+            }
+        }
+
+        long tookMs = System.currentTimeMillis() - begin;
+        return new KnowledgeSearchResult(query, MODE_VECTOR, terms, docs.size(), tookMs, buildTip(docs), docs);
+    }
+
+    // ==================== hybrid：两路召回 + RRF 融合 ====================
+
+    private KnowledgeSearchResult searchHybrid(String query, List<String> terms,
+                                               String category, int limit, long begin) {
+        if (!knowledgeVectorService.available()) {
+            return fallbackToKeyword(query, MODE_HYBRID, terms, category, limit, begin);
+        }
+
+        int topK = Math.max(limit * 3, 6);
+
+        // 1) 关键词一路：粗召回 + 打分，取前 topK
+        List<KnowledgeRepository.KnowledgeRow> kwTop = knowledgeRepository
+                .coarseRecall(terms, category, RECALL_ROW_LIMIT).stream()
+                .map(row -> new ScoredRow(row, score(row, terms)))
+                .filter(s -> s.score() > 0)
+                .sorted(Comparator.comparingInt(ScoredRow::score).reversed())
+                .limit(topK)
+                .map(ScoredRow::row)
+                .toList();
+
+        // 2) 向量一路：取前 topK（回查 MySQL 拿到分类做过滤）
+        List<KnowledgeVectorService.VectorHit> vecHits =
+                knowledgeVectorService.search(query, topK);
+        Map<Long, KnowledgeRepository.KnowledgeRow> vecRows = new HashMap<>();
+        for (KnowledgeRepository.KnowledgeRow row :
+                knowledgeRepository.findByIds(vecHits.stream().map(KnowledgeVectorService.VectorHit::docId).toList())) {
+            vecRows.put(row.id(), row);
+        }
+
+        // 3) RRF 融合：rank 从 1 开始，fused = Σ 1 / (k + rank)
+        Map<Long, Double> fused = new HashMap<>();
+        Map<Long, KnowledgeRepository.KnowledgeRow> allRows = new LinkedHashMap<>();
+
+        for (int i = 0; i < kwTop.size(); i++) {
+            KnowledgeRepository.KnowledgeRow row = kwTop.get(i);
+            allRows.putIfAbsent(row.id(), row);
+            fused.merge(row.id(), 1.0 / (RRF_K + i + 1), Double::sum);
+        }
+
+        int vecRank = 0;
+        for (KnowledgeVectorService.VectorHit hit : vecHits) {
+            KnowledgeRepository.KnowledgeRow row = vecRows.get(hit.docId());
+            if (row == null) {
+                continue;
+            }
+            if (category != null && !category.isBlank() && !category.equals(row.category())) {
+                continue;
+            }
+            vecRank++;
+            allRows.putIfAbsent(row.id(), row);
+            fused.merge(row.id(), 1.0 / (RRF_K + vecRank), Double::sum);
+        }
+
+        List<KnowledgeDoc> docs = allRows.values().stream()
+                .map(row -> toDoc(row, terms, (int) Math.round(fused.getOrDefault(row.id(), 0.0) * 10000)))
+                .sorted(Comparator.comparingInt(KnowledgeDoc::score).reversed())
+                .limit(limit)
+                .toList();
+
+        long tookMs = System.currentTimeMillis() - begin;
+        return new KnowledgeSearchResult(query, MODE_HYBRID, terms, docs.size(), tookMs, buildTip(docs), docs);
+    }
+
+    /**
+     * 向量能力不可用（H2 演示 profile / 没配 Embedding key）时回退到关键词检索。
+     * 返回值里 mode 仍然标记请求的模式，并在 tip 里说明已回退 —— 让调用方和评测报告都能看出来。
+     */
+    private KnowledgeSearchResult fallbackToKeyword(String query, String mode, List<String> terms,
+                                                    String category, int limit, long begin) {
+        KnowledgeSearchResult keyword = searchKeyword(query, MODE_KEYWORD, terms, category, limit, begin);
+        return new KnowledgeSearchResult(keyword.query(), mode, keyword.matchedTerms(), keyword.total(),
+                keyword.tookMs(),
+                "向量检索未启用（未配置 Embedding key 或 Redis 不可达），已自动回退为 keyword 检索",
+                keyword.docs());
+    }
+
+    /** 策略名归一化：未知值一律当作 keyword，保证不传 mode 的老调用方行为不变 */
+    public static String normalizeMode(String mode) {
+        if (mode == null || mode.isBlank()) {
+            return MODE_KEYWORD;
+        }
+        return switch (mode.trim().toLowerCase(Locale.ROOT)) {
+            case MODE_VECTOR -> MODE_VECTOR;
+            case MODE_HYBRID -> MODE_HYBRID;
+            default -> MODE_KEYWORD;
+        };
+    }
+
+    private record ScoredRow(KnowledgeRepository.KnowledgeRow row, int score) {
+    }
+
+    /** 行对象 -> 对外文档对象：这一步算 snippet，分数由调用方传入（关键词分或向量分） */
+    private KnowledgeDoc toDoc(KnowledgeRepository.KnowledgeRow row, List<String> terms, int score) {
         return new KnowledgeDoc(
                 row.id(), row.title(), row.category(), row.keywords(),
                 row.symptom(), row.cause(), row.solution(),
-                score(row, terms),
+                score,
                 buildSnippet(row, terms));
     }
 
@@ -159,6 +328,7 @@ public class KnowledgeSearchService {
     /**
      * 抽取命中片段：找到第一个命中的关键词，取它前后各 60 个字符。
      * 作用是给 Agent 一个"为什么这篇被检索到"的证据，方便它判断该不该采信这篇文档。
+     * 向量检索没有命中的"原词"（语义相似不等于字面包含），这时退化成方案开头作为片段。
      */
     private String buildSnippet(KnowledgeRepository.KnowledgeRow row, List<String> terms) {
         String text = row.symptom() + " " + row.cause() + " " + row.solution();
@@ -177,21 +347,55 @@ public class KnowledgeSearchService {
     }
 
     /**
-     * 把查询串拆成关键词。
-     * 中文没有空格，这里不做分词（HMM/Jieba 属于额外依赖），
-     * 而是依赖调用方（大模型）给出"已经拆好的词"—— 这恰好是 LLM 擅长的。
-     * 我们只负责按空格和常见中文标点切开，并去掉重复项。
+     * 用 jieba 把查询切成关键词。
+     *
+     * <p>P0 版本只按空格/标点切，并注释说"依赖调用方（大模型）给出已经拆好的词"。
+     * 评测证明这条路在 B 档（拿用户原句直接检索）会大面积漏召回，所以 P1 改成 jieba 切词，
+     * 这也是"先建评测基线、再动手优化"的直接收益。
      */
     private List<String> splitTerms(String query) {
         if (query == null || query.isBlank()) {
             return List.of();
         }
-        return Arrays.stream(query.split("[\\s,，、;；/|]+"))
-                .map(String::trim)
-                .filter(term -> !term.isEmpty())
+        List<String> terms = SEGMENTER.sentenceProcess(query).stream()
+                .filter(this::isUsefulTerm)
                 .distinct()
                 .toList();
+        // 如果切词后一个有效词都没有（比如整句都是标点或纯疑问词），退化成整句兜底
+        if (terms.isEmpty()) {
+            String trimmed = query.trim();
+            return trimmed.isEmpty() ? List.of() : List.of(trimmed);
+        }
+        return terms;
     }
+
+    /** 过滤停用词和噪声：单字（"的""了"）基本没有区分度；英文单词和数字保留（HikariPool、500、GC） */
+    private boolean isUsefulTerm(String term) {
+        if (term == null) {
+            return false;
+        }
+        String trimmed = term.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        // 中文单字过滤掉（jieba 会把"的""了""吗"切成单字），英文/数字单字保留
+        if (trimmed.length() == 1) {
+            char c = trimmed.charAt(0);
+            if (c < 128 && Character.isLetterOrDigit(c)) {
+                return true;
+            }
+            return false;
+        }
+        return !STOP_WORDS.contains(trimmed);
+    }
+
+    /** 疑问词/虚词停用表：切词后会带出一堆"怎么""如何""最近""出现"之类的词，会干扰打分 */
+    private static final java.util.Set<String> STOP_WORDS = java.util.Set.of(
+            "怎么", "如何", "为什么", "什么", "哪里", "哪个", "是不是", "有没有", "能否", "可以",
+            "一下", "这个", "那个", "这些", "那些", "我们", "你们", "最近", "出现", "现在",
+            "目前", "情况", "问题", "的时候", "时候", "应该", "需要", "帮我", "帮忙", "看看",
+            "一下吗", "一下呀", "对吧", "呢", "吗", "啊", "吧", "了", "的", "地", "得",
+            "和", "与", "及", "或", "在", "是", "有", "我", "你", "他", "她", "它", "但", "而且");
 
     /** 没查到文档时给 Agent 的引导语：告诉它库里有什么，避免它拿同一个词反复重试 */
     private String buildTip(List<KnowledgeDoc> docs) {

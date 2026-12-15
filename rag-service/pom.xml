@@ -3,18 +3,18 @@
   rag-service 模块 —— 运维知识库检索服务（端口 8083）
 
   职责：把"运维故障处置知识"沉淀成文档库，供 Agent 在诊断时检索。
-  本项目【不使用向量数据库】，用 MySQL 存文档 + 关键词检索，
-  在 rag-service 内部完成 召回 -> 打分 -> 片段抽取 三步，
-  对 agent-core 只暴露一个 /api/rag/search 接口。
 
-  为什么不用向量库（面试一定会被问）：
-    1. 演示项目要保证"clone 下来就能跑"，向量库要多一个中间件 + 一个 Embedding 模型 Key；
-    2. 运维知识库是"强术语"场景（HikariPool、SQLTransientConnectionException、
-       Full GC 这类词几乎不需要语义泛化），关键词检索的准确率并不差；
-    3. 真正的瓶颈是"知识库有没有人维护"，而不是检索算法。
-  升级路径（这也正是要主动讲出来的）：
-    MySQL LIKE 粗召回  ->  ES/全文索引  ->  向量检索(Embedding + 向量库) + 关键词混合检索。
-    本项目已经把"召回层"隔离在 KnowledgeRepository 里，换实现不影响上层和 Feign 契约。
+  P2 之后支持三种检索模式（同一个 /api/rag/search 接口，mode 参数切换）：
+    keyword —— 关键词粗召回 + 加权打分（P0 基线，不依赖任何外部 AI 服务）
+    vector  —— 通义 Embedding + Redis Stack 向量 KNN 检索
+    hybrid  —— 两路召回 + RRF 融合
+
+  为什么保留关键词检索而不是"全量上向量"（面试一定会被问）：
+    1. 运维知识库是"强术语"场景（HikariPool、Full GC 这类词），关键词精确匹配反而更稳；
+    2. H2 零依赖演示、没配 Embedding Key 时仍能跑通（向量能力不可用自动回退 keyword）；
+    3. 三种模式用同一份评测集对照，用数据说话——"为什么做混合检索"才有说服力。
+  升级路径：MySQL LIKE 粗召回 -> ES/全文索引 -> 向量检索 + 关键词混合检索。
+  召回层隔离在 KnowledgeRepository 里，换实现不影响上层和 Feign 契约。
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -72,7 +72,29 @@
             <groupId>com.alibaba.cloud</groupId>
             <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
         </dependency>
-    </dependencies>
+
+        <!--
+          中文分词：Jieba。为什么需要？
+          之前 splitTerms 只按空格/标点切，中文问句没有空格，整句会变成一个 term，
+          SQL LIKE '%整句%' 必然查不到（评测 B 档 hit@1 只有 81.3% 的根因）。
+          Jieba 把整句切成词，如"缓存雪崩把数据库打垮了怎么办" -> 缓存/雪崩/数据库/打垮/怎么办。
+        -->
+    <dependency>
+      <groupId>com.huaban</groupId>
+      <artifactId>jieba-analysis</artifactId>
+      <version>1.0.2</version>
+    </dependency>
+
+    <!-- P2 向量检索：Embedding 模型用 OpenAI 兼容协议（通义千问兼容模式），向量库存 Redis Stack -->
+    <dependency>
+      <groupId>org.springframework.ai</groupId>
+      <artifactId>spring-ai-starter-model-openai</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.ai</groupId>
+      <artifactId>spring-ai-starter-vector-store-redis</artifactId>
+    </dependency>
+  </dependencies>
 
     <build>
         <plugins>

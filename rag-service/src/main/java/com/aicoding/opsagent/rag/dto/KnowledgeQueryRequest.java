@@ -9,10 +9,13 @@ package com.aicoding.opsagent.rag.dto;
  *                 分类过滤能让 Agent 在"已经确定是缓存问题"时缩小范围、提高精度。
  * @param limit    返回文档数，默认 3，服务端上限 5。
  *                 知识库文档很长，返回太多会把大模型上下文挤爆，默认值刻意给得小。
+ * @param mode     检索模式：keyword（关键词，默认）/ vector（向量）/ hybrid（关键词 + 向量混合）。
+ *                 P2 新增，不传即为 keyword，老调用方（agent-core 的 Feign）无感知。
  */
 public record KnowledgeQueryRequest(
         String query,
         String category,
-        Integer limit
+        Integer limit,
+        String mode
 ) {
 }

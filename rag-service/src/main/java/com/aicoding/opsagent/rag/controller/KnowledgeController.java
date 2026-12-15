@@ -2,7 +2,9 @@ package com.aicoding.opsagent.rag.controller;
 
 import com.aicoding.opsagent.rag.dto.KnowledgeQueryRequest;
 import com.aicoding.opsagent.rag.dto.KnowledgeSearchResult;
+import com.aicoding.opsagent.rag.dto.ReindexResult;
 import com.aicoding.opsagent.rag.service.KnowledgeSearchService;
+import com.aicoding.opsagent.rag.service.KnowledgeVectorService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -18,12 +20,14 @@ import org.springframework.web.bind.annotation.RestController;
  * {
  *   "query": "数据库连接池 超时",   // 故障关键词，多个词用空格分隔
  *   "category": "数据库",           // 可选，限定分类：数据库/缓存/应用/JVM
- *   "limit": 3                     // 可选，默认 3，最大 5
+ *   "limit": 3,                    // 可选，默认 3，最大 5
+ *   "mode": "keyword"              // 可选：keyword（默认）/ vector / hybrid
  * }
  *
  * 响应：
  * {
  *   "query": "数据库连接池 超时",
+ *   "mode": "keyword",
  *   "matchedTerms": ["数据库连接池", "超时"],
  *   "total": 1,
  *   "tookMs": 3,
@@ -47,9 +51,12 @@ public class KnowledgeController {
     private static final Logger log = LoggerFactory.getLogger(KnowledgeController.class);
 
     private final KnowledgeSearchService knowledgeSearchService;
+    private final KnowledgeVectorService knowledgeVectorService;
 
-    public KnowledgeController(KnowledgeSearchService knowledgeSearchService) {
+    public KnowledgeController(KnowledgeSearchService knowledgeSearchService,
+                               KnowledgeVectorService knowledgeVectorService) {
         this.knowledgeSearchService = knowledgeSearchService;
+        this.knowledgeVectorService = knowledgeVectorService;
     }
 
     /**
@@ -61,16 +68,30 @@ public class KnowledgeController {
      */
     @PostMapping("/search")
     public KnowledgeSearchResult search(@RequestBody(required = false) KnowledgeQueryRequest request) {
-        log.info("收到知识库检索请求: query={}, category={}, limit={}",
+        log.info("收到知识库检索请求: query={}, category={}, limit={}, mode={}",
                 request == null ? null : request.query(),
                 request == null ? null : request.category(),
-                request == null ? null : request.limit());
+                request == null ? null : request.limit(),
+                request == null ? null : request.mode());
 
         KnowledgeSearchResult result = knowledgeSearchService.search(request);
 
-        log.info("知识库检索完成: matchedTerms={}, 命中文档={} 篇, 耗时={}ms, 得分={}",
-                result.matchedTerms(), result.total(), result.tookMs(),
+        log.info("知识库检索完成: mode={}, matchedTerms={}, 命中文档={} 篇, 耗时={}ms, 得分={}",
+                result.mode(), result.matchedTerms(), result.total(), result.tookMs(),
                 result.docs().stream().map(doc -> doc.id() + ":" + doc.score()).toList());
         return result;
+    }
+
+    /**
+     * 重建向量索引（P2 演示用：改完 data.sql 后调一次即可，不用重启服务）。
+     * H2 演示 profile 下没有 VectorStore，返回 indexed=0 且 vectorStoreAvailable=false。
+     */
+    @PostMapping("/reindex")
+    public ReindexResult reindex() {
+        long begin = System.currentTimeMillis();
+        int indexed = knowledgeVectorService.reindex();
+        long tookMs = System.currentTimeMillis() - begin;
+        log.info("向量索引重建完成: indexed={}, tookMs={}", indexed, tookMs);
+        return new ReindexResult(indexed, tookMs, knowledgeVectorService.available());
     }
 }

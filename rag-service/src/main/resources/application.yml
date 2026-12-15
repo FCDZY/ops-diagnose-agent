@@ -6,8 +6,19 @@ spring:
     # 必须与 agent-core 里 @FeignClient(name = "rag-service") 一致
     name: rag-service
 
+  # ---------- 本地密钥文件（可选） ----------
+  # 仓库根目录的 application-secret.yml 已被 .gitignore 忽略，不会提交到 git。
+  # 同时兼容从仓库根目录（./）和模块目录（../）启动。
+  # P2 接入向量检索后，embedding 的 api-key 用：
+  #   ${DASHSCOPE_API_KEY:${app.secrets.dashscope-api-key:sk-REPLACE_WITH_YOUR_DASHSCOPE_KEY}}
+  config:
+    import: optional:file:./application-secret.yml,optional:file:../application-secret.yml
+
   cloud:
     nacos:
+      # Nacos 3.x 默认开启鉴权，注册必须带账号密码；可用环境变量覆盖
+      username: ${NACOS_USERNAME:nacos}
+      password: ${NACOS_PASSWORD:nacos}
       discovery:
         server-addr: 127.0.0.1:8848
         namespace: public
@@ -21,8 +32,9 @@ spring:
   # 表结构和初始数据由 schema.sql / data.sql 在启动时自动执行（见下面 spring.sql.init）。
   datasource:
     url: jdbc:mysql://127.0.0.1:3306/ops_knowledge?createDatabaseIfNotExist=true&useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
-    username: root
-    password: root
+    username: ${MYSQL_USERNAME:root}
+    # 密码优先级：环境变量 MYSQL_PASSWORD > 本地密钥文件 app.secrets.mysql-password > 默认值
+    password: ${MYSQL_PASSWORD:${app.secrets.mysql-password:root}}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
       # 知识库是"读多写少"的低压场景，连接池给小一点，避免和业务库抢连接
@@ -37,6 +49,49 @@ spring:
       mode: always
       encoding: UTF-8
       continue-on-error: false
+
+  # ==================== P2：向量检索（Redis Stack + Embedding） ====================
+  # Redis Stack 既存文档向量，也负责向量索引（HNSW）和 KNN 检索。
+  # 默认地址来自本地开发环境（192.168.212.131:6380，与 spring-ai-project 共用），可用环境变量覆盖。
+  data:
+    redis:
+      host: ${REDIS_HOST:192.168.212.131}
+      port: ${REDIS_PORT:6380}
+      timeout: 3000ms
+
+  ai:
+    model:
+      # 本服务只做 embedding，其它模型（对话/语音/图像/审核）全部显式关掉：
+      # 不关的话它们默认也会自动装配，启动时校验 api-key 直接失败。
+      chat: none
+      embedding: openai
+      audio:
+        speech: none
+        transcription: none
+      image: none
+      moderation: none
+    openai:
+      embedding:
+        # 密码优先级：环境变量 DASHSCOPE_API_KEY > 本地密钥文件 app.secrets.dashscope-api-key > 占位符
+        api-key: ${DASHSCOPE_API_KEY:${app.secrets.dashscope-api-key:sk-REPLACE_WITH_YOUR_DASHSCOPE_KEY}}
+        # 通义千问 OpenAI 兼容接口；注意 base-url 已带 /v1，所以把 embeddings-path 改成 /embeddings
+        base-url: ${DASHSCOPE_BASE_URL:https://ws-elzfgpbb4mg8irtg.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}
+        embeddings-path: ${DASHSCOPE_EMBEDDINGS_PATH:/embeddings}
+        options:
+          model: ${EMBEDDING_MODEL:qwen3.7-text-embedding}
+          dimensions: 2048
+    vectorstore:
+      redis:
+        # 首次启动自动创建向量索引（schema）；已有索引时会跳过
+        initialize-schema: true
+        index-name: ops_knowledge_vectors
+        # 前缀与 spring-ai-project 的 FCDZY_ 错开，避免共用同一个 Redis 时索引互相污染
+        prefix: "ops:knowledge:"
+
+# 向量索引：启动时是否自动重建（改完 data.sql 后重启或 POST /api/rag/reindex 均可）
+ops-agent:
+  rag:
+    vector-auto-index: true
 
 logging:
   level:

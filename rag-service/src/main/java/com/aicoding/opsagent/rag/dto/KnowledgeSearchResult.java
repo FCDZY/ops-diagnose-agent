@@ -6,6 +6,7 @@ import java.util.List;
  * 知识库检索结果。
  *
  * @param query         原始查询词
+ * @param mode          实际生效的检索模式：keyword / vector / hybrid
  * @param matchedTerms  服务端实际用于检索并命中的词
  *                      （让 Agent 知道"我给的词被拆成了什么"，方便它下一轮换词）
  * @param total         命中并返回的文档数
@@ -15,6 +16,7 @@ import java.util.List;
  */
 public record KnowledgeSearchResult(
         String query,
+        String mode,
         List<String> matchedTerms,
         int total,
         long tookMs,
