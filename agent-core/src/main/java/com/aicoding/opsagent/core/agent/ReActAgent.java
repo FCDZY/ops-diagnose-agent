@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
@@ -541,7 +542,7 @@ public class ReActAgent implements DiagnosisEngine {
                                            UsageCounter usage, List<ToolInvocation> toolInvocations) {
         return new DiagnoseResponse(conversationId, question, name(), status, answer,
                 steps, System.currentTimeMillis() - begin, usage.toTokenUsage(),
-                List.copyOf(toolInvocations), trace);
+                List.copyOf(toolInvocations), trace, MDC.get("traceId"));
     }
 
     private long elapsedMs(long beginNanos) {

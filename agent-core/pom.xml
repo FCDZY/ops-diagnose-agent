@@ -34,6 +34,12 @@
             <artifactId>spring-boot-starter-web</artifactId>
         </dependency>
 
+        <!-- Actuator：暴露 /actuator/health 健康检查与 metrics 端点 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
         <!-- OpenFeign：声明式 HTTP 客户端，工具就是靠它调用 log-service / rag-service -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>

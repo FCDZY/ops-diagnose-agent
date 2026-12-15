@@ -107,10 +107,20 @@ ops-agent:
     log-url: ""
     rag-url: ""
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
 logging:
   level:
     com.aicoding.opsagent.core: DEBUG
     # 打印 Feign 的完整请求/响应，确认"工具到底调没调通"时非常有用
     com.aicoding.opsagent.core.feign: DEBUG
   pattern:
-    console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"
+    # %X{traceId:-} 输出 MDC 里的 traceId，没有则显示 "-"
+    console: "%d{HH:mm:ss.SSS} %-5level [%X{traceId:-}] [%thread] %logger{36} - %msg%n"

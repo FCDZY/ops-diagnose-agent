@@ -89,8 +89,21 @@ ops-gateway:
     permits-per-second: 5
     burst-capacity: 10
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
 logging:
   level:
     com.aicoding.opsagent.gateway: DEBUG
     org.springframework.cloud.gateway: INFO
     org.springframework.cloud.loadbalancer: INFO
+  pattern:
+    # 网关是 WebFlux，没有 Servlet 的 MDC 线程绑定，日志里只打常规格式；
+    # TraceId 由 TraceIdFilter 在响应头和转发头里传递。
+    console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"

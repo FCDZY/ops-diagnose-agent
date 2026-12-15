@@ -29,12 +29,21 @@ spring:
   jackson:
     default-property-inclusion: non_null   # tip 为 null 时不输出该字段，减少无意义的 token 消耗
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+
 logging:
   level:
     # 打开自己的包，能看到每次检索的入参和结果摘要，联调非常方便
     com.aicoding.opsagent.log: DEBUG
   pattern:
-    console: "%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"
+    console: "%d{HH:mm:ss.SSS} %-5level [%X{traceId:-}] [%thread] %logger{36} - %msg%n"
 
 # ==================== 日志数据源配置 ====================
 ops-agent:

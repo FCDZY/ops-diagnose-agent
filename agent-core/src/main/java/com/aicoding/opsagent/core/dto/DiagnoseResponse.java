@@ -19,6 +19,7 @@ import java.util.List;
  * @param usage          大模型 token 用量统计
  * @param toolInvocations 每次工具调用的耗时与成败
  * @param trace          每一步的 Thought / Action / Observation
+ * @param traceId        链路追踪 ID（与响应头 X-Trace-Id、各服务日志 MDC 里的 traceId 一致）
  */
 public record DiagnoseResponse(
         String conversationId,
@@ -30,6 +31,7 @@ public record DiagnoseResponse(
         long elapsedMs,
         TokenUsage usage,
         List<ToolInvocation> toolInvocations,
-        List<ReActStep> trace
+        List<ReActStep> trace,
+        String traceId
 ) {
 }

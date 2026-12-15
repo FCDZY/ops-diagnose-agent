@@ -380,7 +380,7 @@ agent_cloud/
 
 - [ ] **限流是进程内的**，网关多实例部署时放行量会翻倍 → 换 Redis + Lua 或 Sentinel
 - [ ] **对话记忆在 JVM 内存里**，水平扩容后会话会漂移 → 换 Redis（`ConversationMemory` 接口已隔离）
-- [~] **可观测性**：已有每步 LLM/工具耗时（`trace.llmMs/toolMs`）与 token 用量（`usage`，eval 汇总 `avgTokens/avgLlmMs/avgToolMs`）；还没有 Micrometer 指标、分布式 traceId、SkyWalking → 下一步接 Actuator + Micrometer/SkyWalking
+- [~] **可观测性**：已有每步 LLM/工具耗时（`trace.llmMs/toolMs/toolSuccess`）、token 用量（`usage`，eval 汇总 `avgTokens/avgLlmMs/avgToolMs`）、工具调用明细（`toolInvocations`）、分布式 traceId（网关 `X-Trace-Id` → 下游 MDC → Feign 透传，日志 pattern 带 `%X{traceId:-}`，`DiagnoseResponse.traceId`）与 Actuator 健康检查（四服务 `/actuator/health`，网关白名单放行）；还没有 Micrometer 指标、SkyWalking APM、SSE 心跳 → 下一步 Micrometer Tracing / SkyWalking
 - [ ] **没有熔断/重试退避**：Feign 工具异常已实测会转成错误 Observation 回灌（超时 15.06s / 连接拒绝 0.02s，日志挂掉时 5 轮 23.4s 仍 FINISHED），但缺 Resilience4j/Sentinel 熔断与退避，模型会重复调用消耗轮次 → 见 `eval/boundary-test.md`
 - [ ] **关键词召回用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈（已加向量 + 混合检索，仍缺 Rerank / ES）
 - [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟/平均 Token/平均 LLM 耗时/平均工具耗时），支持三模式 + react/fc 双引擎对照 + 失败边界实验（`eval/boundary-test.md`）→ 待补：真实 ELK 数据

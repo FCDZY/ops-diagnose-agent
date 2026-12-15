@@ -12,6 +12,7 @@ import com.aicoding.opsagent.core.dto.ToolInvocation;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -76,13 +77,13 @@ public class AgentController {
             // 调用方（以及以后接的前端）只处理一种响应结构，不用再区分错误格式
             return new DiagnoseResponse(request == null ? null : request.conversationId(),
                     null, engineName, "ERROR", "question 不能为空，请传入自然语言运维提问。",
-                    0, 0L, TokenUsage.ZERO, List.of(), List.of());
+                    0, 0L, TokenUsage.ZERO, List.of(), List.of(), MDC.get("traceId"));
         }
         DiagnosisEngine engine = engines.get(engineName);
         if (engine == null) {
             return new DiagnoseResponse(request.conversationId(), request.question(), engineName, "ERROR",
                     "未知的 engine: " + engineName + "。可选值：" + engines.keySet(),
-                    0, 0L, TokenUsage.ZERO, List.of(), List.of());
+                    0, 0L, TokenUsage.ZERO, List.of(), List.of(), MDC.get("traceId"));
         }
 
         log.info("收到诊断请求: conversationId={}, engine={}, question={}",
@@ -100,7 +101,8 @@ public class AgentController {
                     "诊断执行失败：" + e.getClass().getSimpleName() + " - " + e.getMessage()
                             + "\n\n常见原因：1) 没有配置 DEEPSEEK_API_KEY 环境变量；"
                             + "2) 网络无法访问 api.deepseek.com；3) 账户余额不足。",
-                    0, System.currentTimeMillis() - begin, TokenUsage.ZERO, List.of(), List.of());
+                    0, System.currentTimeMillis() - begin, TokenUsage.ZERO, List.of(), List.of(),
+                    MDC.get("traceId"));
         }
     }
 
@@ -154,10 +156,15 @@ public class AgentController {
         log.info("收到流式诊断请求: conversationId={}, engine={}, question={}",
                 conversationId, engineName, question);
 
+        // 捕获当前（请求）线程里的 traceId：boundedElastic 是另一个线程，MDC 不会自动继承
+        final String traceId = MDC.get("traceId");
         // Flux.create：由我们自己控制什么时候往下游推数据（适合把阻塞式逻辑桥接成响应式流）
         return Flux.create(sink -> Schedulers.boundedElastic().schedule(() -> {
+            if (traceId != null) {
+                MDC.put("traceId", traceId);   // 恢复给日志与 Feign 拦截器使用
+            }
             try {
-                engine.diagnoseStream(conversationId, question, new SseEventSink(sink));
+                engine.diagnoseStream(conversationId, question, new SseEventSink(sink, traceId));
                 if (!sink.isCancelled()) {
                     sink.complete();     // 正常结束，SSE 连接关闭
                 }
@@ -167,6 +174,8 @@ public class AgentController {
                     sink.next(event("error", toJson(Map.of("message", "诊断异常：" + e.getMessage()))));
                     sink.complete();
                 }
+            } finally {
+                MDC.remove("traceId");
             }
         }));
     }
@@ -214,15 +223,18 @@ public class AgentController {
     private final class SseEventSink implements AgentEventSink {
 
         private final FluxSink<ServerSentEvent<String>> sink;
+        private final String traceId;
 
-        private SseEventSink(FluxSink<ServerSentEvent<String>> sink) {
+        private SseEventSink(FluxSink<ServerSentEvent<String>> sink, String traceId) {
             this.sink = sink;
+            this.traceId = traceId == null ? "" : traceId;
         }
 
         @Override
         public void onStart(String conversationId, List<String> toolNames) {
             emit("start", toJson(Map.of(
                     "conversationId", conversationId == null ? "" : conversationId,
+                    "traceId", traceId,
                     "tools", toolNames)));
         }
 

@@ -53,6 +53,12 @@
             <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
         </dependency>
 
+        <!-- Actuator：网关同样暴露 /actuator/health，白名单已放行 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
         <!--
           【如果要用官方的 Redis 限流器，需要额外加这两个依赖，本项目没用】
           <dependency>

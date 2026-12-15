@@ -38,6 +38,12 @@
             <artifactId>spring-boot-starter-web</artifactId>
         </dependency>
 
+        <!-- Actuator：暴露 /actuator/health 健康检查 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
         <!--
           JDBC + HikariCP 连接池。这里刻意不用 MyBatis / JPA：
           本服务的持久化操作只有"一条检索 SQL + 一条全量兜底查询"，

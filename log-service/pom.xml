@@ -38,6 +38,12 @@
             <artifactId>spring-boot-starter-web</artifactId>
         </dependency>
 
+        <!-- Actuator：暴露 /actuator/health 健康检查 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
         <!-- 注册到 Nacos，agent-core 才能用 Feign 通过服务名找到本服务的实例 -->
         <dependency>
             <groupId>com.alibaba.cloud</groupId>
