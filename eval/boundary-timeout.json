@@ -1,0 +1,1 @@
+{"toolName":"search_logs","observation":"错误：工具 search_logs 执行失败（RetryableException）：Read timed out executing POST http://127.0.0.1:19999/api/logs/search。可以尝试调整参数或改用其他工具。"}

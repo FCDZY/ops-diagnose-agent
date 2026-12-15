@@ -342,6 +342,9 @@ agent_cloud/
 | FC 引擎（同步，真实 DeepSeek） | 6 轮 / 13 次工具调用（原生并行）/ 33.4s / 报告 8117 字 |
 | ReAct 引擎（同步，同一问题） | 6 轮 / 6 次工具调用 / 16.3s / 报告 4664 字 |
 | 检索三模式（20 题 · B 档用户原句） | keyword hit@1 93.8% / 9.1ms；vector 93.8% / 132.2ms；hybrid 93.8% / 144.4ms（A 档均 100%） |
+| 工具超时 / 不可用边界 | 超时 15.06s / 连接拒绝 0.02s，均 HTTP 200 + 错误 Observation；日志服务挂掉时真实诊断 5 轮 23.4s 仍 `FINISHED`，报告如实说明「日志不可用」 |
+| 负样本拒答（天气） | 1 轮 / 2.4s / 0 次工具调用，明确说明无法获取实时气象数据 |
+| max-steps=1 强制收敛 | ReAct 2 轮 12.4s 3753 字；FC 2 轮 12.1s 4398 字，均 `MAX_STEPS_REACHED`（详见 `eval/boundary-test.md`） |
 
 ---
 
@@ -352,9 +355,9 @@ agent_cloud/
 - [ ] **限流是进程内的**，网关多实例部署时放行量会翻倍 → 换 Redis + Lua 或 Sentinel
 - [ ] **对话记忆在 JVM 内存里**，水平扩容后会话会漂移 → 换 Redis（`ConversationMemory` 接口已隔离）
 - [ ] **缺少可观测性**：只有日志，没有 token 消耗 / 工具成功率 / P99 指标 → 接 Micrometer + SkyWalking
-- [ ] **只有 Feign 超时，没有熔断降级** → 接 Resilience4j/Sentinel，下游挂掉时降级成"工具不可用"的 Observation
+- [ ] **没有熔断/重试退避**：Feign 工具异常已实测会转成错误 Observation 回灌（超时 15.06s / 连接拒绝 0.02s，日志挂掉时 5 轮 23.4s 仍 FINISHED），但缺 Resilience4j/Sentinel 熔断与退避，模型会重复调用消耗轮次 → 见 `eval/boundary-test.md`
 - [ ] **关键词召回用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈（已加向量 + 混合检索，仍缺 Rerank / ES）
-- [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟），支持三模式对照 → 待补：e2e react vs fc 对照基线、真实 ELK 数据、token 成本统计
+- [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟），支持三模式 + react/fc 双引擎对照 + 失败边界实验（`eval/boundary-test.md`）→ 待补：真实 ELK 数据、token 成本统计
 - [ ] **没有契约测试** → 服务间靠 JSON 字段约定，生产应上 Spring Cloud Contract 或 OpenAPI 生成代码
 
 ---
