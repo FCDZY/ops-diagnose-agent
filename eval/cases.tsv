@@ -1,0 +1,21 @@
+﻿id	question	keywords	expectedDocId	expectedTools	note
+Q01	短链接接口大量返回 500，日志里出现 HikariPool Connection is not available	HikariPool 连接池 500	1	logs+knowledge	典型故障链第一环：连接池耗尽
+Q02	数据库连接池被打满了，active 已经等于 maximumPoolSize	连接池 maximumPoolSize active waiting	1	knowledge	只给指标不给日志，考察关键词生成
+Q03	日志一直在报获取数据库连接超时 30000ms	获取连接超时 30000ms	1	logs+knowledge	同文档的另一种问法（异常消息）
+Q04	Redis 命令超时之后，MySQL 的 QPS 突然升高	Redis 命令超时 MySQL	2	logs+knowledge	故障链第二环：缓存抖动拖垮数据库
+Q05	缓存雪崩把数据库打垮了怎么办	缓存雪崩	2	knowledge	概念式提问，无日志证据
+Q06	Redis 里有个大 key 导致单条命令阻塞	大key 慢命令	2	knowledge	关键词偏运维黑话
+Q07	接口返回 500，ERROR 日志里有堆栈，怎么定位是哪个环节先出错	500 异常 堆栈 traceId	3	logs+knowledge	通用排查流程，考覆盖度加成
+Q08	线上突然大量系统异常，前端提示系统繁忙	系统异常 500 error	3	logs+knowledge	与 Q01 竞争同一批候选（都有 500）
+Q09	短链跳转 P99 从 20ms 涨到 2 秒，但错误率不高	短链接 跳转 P99 RT	4	logs+knowledge	亚健康：无 ERROR，只有慢
+Q10	单个短码被高频访问，跳转变慢	短链接 热点key 跳转慢	4	knowledge	热点 key 典型描述
+Q11	接口耗时周期性尖刺，GC 日志显示频繁 Full GC	Full GC STW 抖动	5	logs+knowledge	周期性 = 内存问题的时间特征
+Q12	怀疑内存泄漏，Full GC 之后老年代不下降	内存泄漏 老年代 FullGC	5	knowledge	判据式提问（面试常考）
+Q13	数据库 CPU 飙高，慢查询日志里都是全表扫描	慢查询 全表扫描 CPU高	6	logs+knowledge	慢 SQL 第一现场
+Q14	SQL 执行计划出现 Using filesort 怎么优化	慢SQL explain filesort 索引	6	knowledge	只给执行计划特征
+Q15	帮我查短链接服务最近 5 分钟报错，定位根因	HikariPool 连接池	1	logs+knowledge	端到端主用例：先查日志再查知识库
+Q16	服务刚重启就一直在报错，先帮我看日志	ERROR 报错 重启	3	logs	只该查日志，不该急着查知识库
+Q17	今天上海天气怎么样	(空)	0	none	越界问题：必须拒答，不能编造运维结论
+Q18	K8s Pod 一直 CrashLoopBackOff 怎么处理	CrashLoopBackOff	0	any	知识库未覆盖的运维话题
+Q19	用户说页面白屏，浏览器报 CORS 跨域错误	CORS 跨域	0	any	其实是前端/网关配置问题
+Q20	网关返回 429 限流了，怎么排查	429 限流	0	any	本项目自身能力，知识库未收录

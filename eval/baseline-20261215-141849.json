@@ -1,0 +1,353 @@
+{
+    "generatedAt":  "2026-12-15T14:18:49.8879187+08:00",
+    "mode":  "rag",
+    "rag":  [
+                {
+                    "kind":  "rag",
+                    "field":  "keywords",
+                    "label":  "A 档：理想关键词",
+                    "total":  16,
+                    "hit1":  1,
+                    "hit3":  1,
+                    "mrr":  1,
+                    "avgMs":  9.1,
+                    "p95Ms":  15,
+                    "rows":  [
+                                 {
+                                     "id":  "Q01",
+                                     "expected":  1,
+                                     "rank":  1,
+                                     "got":  "1,3,2",
+                                     "ms":  15,
+                                     "terms":  "HikariPool 连接池 500",
+                                     "title":  "数据库连接池耗尽（HikariPool Connection is not available）",
+                                     "query":  "HikariPool 连接池 500"
+                                 },
+                                 {
+                                     "id":  "Q02",
+                                     "expected":  1,
+                                     "rank":  1,
+                                     "got":  "1,2,3",
+                                     "ms":  11,
+                                     "terms":  "连接池 maximumPoolSize active waiting",
+                                     "title":  "数据库连接池耗尽（HikariPool Connection is not available）",
+                                     "query":  "连接池 maximumPoolSize active waiting"
+                                 },
+                                 {
+                                     "id":  "Q03",
+                                     "expected":  1,
+                                     "rank":  1,
+                                     "got":  "1,6,2",
+                                     "ms":  9,
+                                     "terms":  "获取 连接 超时 30000ms",
+                                     "title":  "数据库连接池耗尽（HikariPool Connection is not available）",
+                                     "query":  "获取连接超时 30000ms"
+                                 },
+                                 {
+                                     "id":  "Q04",
+                                     "expected":  2,
+                                     "rank":  1,
+                                     "got":  "2,1,6",
+                                     "ms":  11,
+                                     "terms":  "Redis 命令 超时 MySQL",
+                                     "title":  "Redis 命令超时（缓存抖动把数据库拖垮）",
+                                     "query":  "Redis 命令超时 MySQL"
+                                 },
+                                 {
+                                     "id":  "Q05",
+                                     "expected":  2,
+                                     "rank":  1,
+                                     "got":  "2,4,5",
+                                     "ms":  8,
+                                     "terms":  "缓存 雪崩",
+                                     "title":  "Redis 命令超时（缓存抖动把数据库拖垮）",
+                                     "query":  "缓存雪崩"
+                                 },
+                                 {
+                                     "id":  "Q06",
+                                     "expected":  2,
+                                     "rank":  1,
+                                     "got":  "2,4,6",
+                                     "ms":  9,
+                                     "terms":  "key 命令",
+                                     "title":  "Redis 命令超时（缓存抖动把数据库拖垮）",
+                                     "query":  "大key 慢命令"
+                                 },
+                                 {
+                                     "id":  "Q07",
+                                     "expected":  3,
+                                     "rank":  1,
+                                     "got":  "3,1",
+                                     "ms":  9,
+                                     "terms":  "500 异常 堆栈 traceId",
+                                     "title":  "接口 500 错误通用排查流程",
+                                     "query":  "500 异常 堆栈 traceId"
+                                 },
+                                 {
+                                     "id":  "Q08",
+                                     "expected":  3,
+                                     "rank":  1,
+                                     "got":  "3,1,5",
+                                     "ms":  9,
+                                     "terms":  "系统 异常 500 error",
+                                     "title":  "接口 500 错误通用排查流程",
+                                     "query":  "系统异常 500 error"
+                                 },
+                                 {
+                                     "id":  "Q09",
+                                     "expected":  4,
+                                     "rank":  1,
+                                     "got":  "4,2,6",
+                                     "ms":  8,
+                                     "terms":  "链接 跳转 P99 RT",
+                                     "title":  "短链接跳转响应变慢（P99 耗时升高）",
+                                     "query":  "短链接 跳转 P99 RT"
+                                 },
+                                 {
+                                     "id":  "Q10",
+                                     "expected":  4,
+                                     "rank":  1,
+                                     "got":  "4,2,6",
+                                     "ms":  9,
+                                     "terms":  "链接 热点 key 跳转",
+                                     "title":  "短链接跳转响应变慢（P99 耗时升高）",
+                                     "query":  "短链接 热点key 跳转慢"
+                                 },
+                                 {
+                                     "id":  "Q11",
+                                     "expected":  5,
+                                     "rank":  1,
+                                     "got":  "5,2",
+                                     "ms":  7,
+                                     "terms":  "Full GC STW 抖动",
+                                     "title":  "JVM 频繁 Full GC 导致接口周期性抖动",
+                                     "query":  "Full GC STW 抖动"
+                                 },
+                                 {
+                                     "id":  "Q12",
+                                     "expected":  5,
+                                     "rank":  1,
+                                     "got":  "5,3",
+                                     "ms":  9,
+                                     "terms":  "内存 泄漏 年代 FullGC",
+                                     "title":  "JVM 频繁 Full GC 导致接口周期性抖动",
+                                     "query":  "内存泄漏 老年代 FullGC"
+                                 },
+                                 {
+                                     "id":  "Q13",
+                                     "expected":  6,
+                                     "rank":  1,
+                                     "got":  "6,2,4",
+                                     "ms":  11,
+                                     "terms":  "查询 全表 扫描 CPU",
+                                     "title":  "MySQL 慢查询导致连接堆积与 CPU 飙高",
+                                     "query":  "慢查询 全表扫描 CPU高"
+                                 },
+                                 {
+                                     "id":  "Q14",
+                                     "expected":  6,
+                                     "rank":  1,
+                                     "got":  "6,1,2",
+                                     "ms":  7,
+                                     "terms":  "SQL explain filesort 索引",
+                                     "title":  "MySQL 慢查询导致连接堆积与 CPU 飙高",
+                                     "query":  "慢SQL explain filesort 索引"
+                                 },
+                                 {
+                                     "id":  "Q15",
+                                     "expected":  1,
+                                     "rank":  1,
+                                     "got":  "1,2,3",
+                                     "ms":  6,
+                                     "terms":  "HikariPool 连接池",
+                                     "title":  "数据库连接池耗尽（HikariPool Connection is not available）",
+                                     "query":  "HikariPool 连接池"
+                                 },
+                                 {
+                                     "id":  "Q16",
+                                     "expected":  3,
+                                     "rank":  1,
+                                     "got":  "3,5",
+                                     "ms":  7,
+                                     "terms":  "ERROR 报错 重启",
+                                     "title":  "接口 500 错误通用排查流程",
+                                     "query":  "ERROR 报错 重启"
+                                 }
+                             ]
+                },
+                {
+                    "kind":  "rag",
+                    "field":  "question",
+                    "label":  "B 档：用户原句",
+                    "total":  16,
+                    "hit1":  0.9375,
+                    "hit3":  1,
+                    "mrr":  0.95833333333333337,
+                    "avgMs":  9.4,
+                    "p95Ms":  13,
+                    "rows":  [
+                                 {
+                                     "id":  "Q01",
+                                     "expected":  1,
+                                     "rank":  1,
+                                     "got":  "1,3,4",
+                                     "ms":  12,
+                                     "terms":  "链接 接口 大量 返回 500 日志 出现 HikariPool Connection is not available",
+                                     "title":  "数据库连接池耗尽（HikariPool Connection is not available）",
+                                     "query":  "短链接接口大量返回 500，日志里出现 HikariPool Connection is not available"
+                                 },
+                                 {
+                                     "id":  "Q02",
+                                     "expected":  1,
+                                     "rank":  1,
+                                     "got":  "1,3,2",
+                                     "ms":  13,
+                                     "terms":  "数据库 连接池 打满 active 已经 等于 maximumPoolSize",
+                                     "title":  "数据库连接池耗尽（HikariPool Connection is not available）",
+                                     "query":  "数据库连接池被打满了，active 已经等于 maximumPoolSize"
+                                 },
+                                 {
+                                     "id":  "Q03",
+                                     "expected":  1,
+                                     "rank":  1,
+                                     "got":  "1,6,2",
+                                     "ms":  8,
+                                     "terms":  "日志 一直 获取 数据库 连接 超时 30000ms",
+                                     "title":  "数据库连接池耗尽（HikariPool Connection is not available）",
+                                     "query":  "日志一直在报获取数据库连接超时 30000ms"
+                                 },
+                                 {
+                                     "id":  "Q04",
+                                     "expected":  2,
+                                     "rank":  1,
+                                     "got":  "2,6,1",
+                                     "ms":  9,
+                                     "terms":  "Redis 命令 超时 之后 MySQL QPS 突然 升高",
+                                     "title":  "Redis 命令超时（缓存抖动把数据库拖垮）",
+                                     "query":  "Redis 命令超时之后，MySQL 的 QPS 突然升高"
+                                 },
+                                 {
+                                     "id":  "Q05",
+                                     "expected":  2,
+                                     "rank":  1,
+                                     "got":  "2,4,1",
+                                     "ms":  7,
+                                     "terms":  "缓存 雪崩 数据库 打垮 怎么办",
+                                     "title":  "Redis 命令超时（缓存抖动把数据库拖垮）",
+                                     "query":  "缓存雪崩把数据库打垮了怎么办"
+                                 },
+                                 {
+                                     "id":  "Q06",
+                                     "expected":  2,
+                                     "rank":  1,
+                                     "got":  "2,1,4",
+                                     "ms":  8,
+                                     "terms":  "Redis key 导致 单条 命令 阻塞",
+                                     "title":  "Redis 命令超时（缓存抖动把数据库拖垮）",
+                                     "query":  "Redis 里有个大 key 导致单条命令阻塞"
+                                 },
+                                 {
+                                     "id":  "Q07",
+                                     "expected":  3,
+                                     "rank":  1,
+                                     "got":  "3,1,5",
+                                     "ms":  11,
+                                     "terms":  "接口 返回 500 ERROR 日志 堆栈 怎么 定位 哪个 环节 出错",
+                                     "title":  "接口 500 错误通用排查流程",
+                                     "query":  "接口返回 500，ERROR 日志里有堆栈，怎么定位是哪个环节先出错"
+                                 },
+                                 {
+                                     "id":  "Q08",
+                                     "expected":  3,
+                                     "rank":  1,
+                                     "got":  "3,6,1",
+                                     "ms":  9,
+                                     "terms":  "线上 突然 大量 系统 异常 前端 提示 繁忙",
+                                     "title":  "接口 500 错误通用排查流程",
+                                     "query":  "线上突然大量系统异常，前端提示系统繁忙"
+                                 },
+                                 {
+                                     "id":  "Q09",
+                                     "expected":  4,
+                                     "rank":  1,
+                                     "got":  "4,2,1",
+                                     "ms":  9,
+                                     "terms":  "短链 跳转 P99 20ms 涨到 2 错误率 不高",
+                                     "title":  "短链接跳转响应变慢（P99 耗时升高）",
+                                     "query":  "短链跳转 P99 从 20ms 涨到 2 秒，但错误率不高"
+                                 },
+                                 {
+                                     "id":  "Q10",
+                                     "expected":  4,
+                                     "rank":  1,
+                                     "got":  "4",
+                                     "ms":  6,
+                                     "terms":  "单个 短码 高频 访问 转变",
+                                     "title":  "短链接跳转响应变慢（P99 耗时升高）",
+                                     "query":  "单个短码被高频访问，跳转变慢"
+                                 },
+                                 {
+                                     "id":  "Q11",
+                                     "expected":  5,
+                                     "rank":  1,
+                                     "got":  "5,1,4",
+                                     "ms":  11,
+                                     "terms":  "接口 耗时 周期性 尖刺 GC 日志 显示 频繁 Full",
+                                     "title":  "JVM 频繁 Full GC 导致接口周期性抖动",
+                                     "query":  "接口耗时周期性尖刺，GC 日志显示频繁 Full GC"
+                                 },
+                                 {
+                                     "id":  "Q12",
+                                     "expected":  5,
+                                     "rank":  1,
+                                     "got":  "5,3",
+                                     "ms":  9,
+                                     "terms":  "怀疑 内存 泄漏 Full GC 之后 年代 下降",
+                                     "title":  "JVM 频繁 Full GC 导致接口周期性抖动",
+                                     "query":  "怀疑内存泄漏，Full GC 之后老年代不下降"
+                                 },
+                                 {
+                                     "id":  "Q13",
+                                     "expected":  6,
+                                     "rank":  1,
+                                     "got":  "6,2,1",
+                                     "ms":  8,
+                                     "terms":  "数据库 CPU 飙高 查询 日志 全表 扫描",
+                                     "title":  "MySQL 慢查询导致连接堆积与 CPU 飙高",
+                                     "query":  "数据库 CPU 飙高，慢查询日志里都是全表扫描"
+                                 },
+                                 {
+                                     "id":  "Q14",
+                                     "expected":  6,
+                                     "rank":  1,
+                                     "got":  "6,1,2",
+                                     "ms":  9,
+                                     "terms":  "SQL 执行 计划 出现 Using filesort 怎么 优化",
+                                     "title":  "MySQL 慢查询导致连接堆积与 CPU 飙高",
+                                     "query":  "SQL 执行计划出现 Using filesort 怎么优化"
+                                 },
+                                 {
+                                     "id":  "Q15",
+                                     "expected":  1,
+                                     "rank":  3,
+                                     "got":  "3,4,1",
+                                     "ms":  12,
+                                     "terms":  "我查 链接 服务 最近 5 分钟 报错 定位 根因",
+                                     "title":  "数据库连接池耗尽（HikariPool Connection is not available）",
+                                     "query":  "帮我查短链接服务最近 5 分钟报错，定位根因"
+                                 },
+                                 {
+                                     "id":  "Q16",
+                                     "expected":  3,
+                                     "rank":  1,
+                                     "got":  "3,1,6",
+                                     "ms":  9,
+                                     "terms":  "服务 重启 一直 报错 先帮 日志",
+                                     "title":  "接口 500 错误通用排查流程",
+                                     "query":  "服务刚重启就一直在报错，先帮我看日志"
+                                 }
+                             ]
+                }
+            ],
+    "e2e":  null
+}

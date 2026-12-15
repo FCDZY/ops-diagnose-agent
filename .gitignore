@@ -36,3 +36,10 @@ Thumbs.db
 
 # ---------- 面试准备文档：只留本地，不推远程 ----------
 docs/
+
+# ---------- 评测产物：日志和临时报告不入库 ----------
+eval/*.log
+eval/*.log.err
+eval/*.err
+eval/tmp-*
+eval/_jartmp*/
