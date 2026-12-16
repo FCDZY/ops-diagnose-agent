@@ -2,6 +2,8 @@ package com.aicoding.opsagent.core.agent;
 
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.memory.ConversationMemory;
+import com.aicoding.opsagent.core.agent.exception.AgentTimeoutException;
+import com.aicoding.opsagent.core.config.OpsAgentProperties;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
@@ -10,11 +12,15 @@ import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.prompt.Prompt;
 import reactor.core.publisher.Flux;
 
+import java.net.SocketTimeoutException;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Function Calling 引擎单元测试：用脚本化的假 ChatModel 替代真实大模型 API。
@@ -22,6 +28,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 要么只有文本（最终报告）。测试不花钱、不依赖网络，还能精确控制每一轮模型返回什么。
  */
 class FcAgentTest {
+
+    private static OpsAgentProperties props(int maxSteps) {
+        return new OpsAgentProperties(maxSteps, Duration.ofSeconds(60),
+                new OpsAgentProperties.Retry(2, Duration.ofMillis(1), Duration.ofMillis(5)),
+                new OpsAgentProperties.Context(12000, 8),
+                new OpsAgentProperties.Executor(4, 8, 32));
+    }
 
     private static OpsTool fakeTool(String name, String observation) {
         return new OpsTool() {
@@ -92,7 +105,7 @@ class FcAgentTest {
                 new AssistantMessage("## 根因\nRedis 命令超时"));
         ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测：ERROR Redis timeout")));
         ConversationMemory memory = new ConversationMemory(5);
-        FcAgent agent = new FcAgent(model, registry, memory, 6);
+        FcAgent agent = new FcAgent(model, registry, memory, props(6));
 
         DiagnoseResponse response = agent.diagnose("conv-1", "短链接服务最近报什么错");
 
@@ -119,7 +132,7 @@ class FcAgentTest {
                 toolCallReply("search_logs", "{}"),
                 new AssistantMessage("根因是 Redis 超时"));
         ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测")));
-        FcAgent agent = new FcAgent(model, registry, new ConversationMemory(5), 1);
+        FcAgent agent = new FcAgent(model, registry, new ConversationMemory(5), props(1));
 
         DiagnoseResponse response = agent.diagnose("conv-2", "短链报错");
 
@@ -135,7 +148,7 @@ class FcAgentTest {
                 toolCallReply("nope", "{}"),
                 new AssistantMessage("结论"));
         ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测")));
-        FcAgent agent = new FcAgent(model, registry, new ConversationMemory(5), 6);
+        FcAgent agent = new FcAgent(model, registry, new ConversationMemory(5), props(6));
 
         DiagnoseResponse response = agent.diagnose("conv-3", "短链报错");
 
@@ -144,5 +157,61 @@ class FcAgentTest {
         assertThat(response.trace().get(0).observation()).contains("不存在名为 nope");
         assertThat(response.toolInvocations()).hasSize(1);
         assertThat(response.toolInvocations().get(0).success()).isFalse();
+    }
+
+    @Test
+    void retriesTransientModelFailure() {
+        AtomicInteger calls = new AtomicInteger();
+        ChatModel model = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                if (calls.getAndIncrement() == 0) {
+                    throw new RuntimeException(new SocketTimeoutException("timeout"));
+                }
+                return new ChatResponse(List.of(new Generation(new AssistantMessage("重试成功后的报告"))));
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                return Flux.error(new UnsupportedOperationException());
+            }
+        };
+        ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测")));
+        FcAgent agent = new FcAgent(model, registry, new ConversationMemory(5), props(6));
+
+        DiagnoseResponse response = agent.diagnose("conv-4", "短链报错");
+
+        assertThat(response.status()).isEqualTo("FINISHED");
+        assertThat(response.answer()).contains("重试成功");
+        assertThat(calls.get()).isEqualTo(2);
+    }
+
+    @Test
+    void throwsTimeoutWhenTotalDeadlineExceeded() {
+        ChatModel slowModel = new ChatModel() {
+            @Override
+            public ChatResponse call(Prompt prompt) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return new ChatResponse(List.of(new Generation(new AssistantMessage("太晚了"))));
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(Prompt prompt) {
+                return Flux.just(call(prompt));
+            }
+        };
+        OpsAgentProperties shortTimeout = new OpsAgentProperties(6, Duration.ofMillis(30),
+                new OpsAgentProperties.Retry(2, Duration.ofMillis(1), Duration.ofMillis(5)),
+                new OpsAgentProperties.Context(12000, 8),
+                new OpsAgentProperties.Executor(4, 8, 32));
+        ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测")));
+        FcAgent agent = new FcAgent(slowModel, registry, new ConversationMemory(5), shortTimeout);
+
+        assertThatThrownBy(() -> agent.diagnose("conv-5", "短链报错"))
+                .isInstanceOf(AgentTimeoutException.class);
     }
 }

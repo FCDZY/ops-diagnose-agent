@@ -1,8 +1,13 @@
 package com.aicoding.opsagent.core.controller;
 
 import com.aicoding.opsagent.core.agent.AgentEventSink;
+import com.aicoding.opsagent.core.agent.AgentTaskExecutor;
 import com.aicoding.opsagent.core.agent.FcAgent;
 import com.aicoding.opsagent.core.agent.ToolRegistry;
+import com.aicoding.opsagent.core.agent.exception.AgentBusyException;
+import com.aicoding.opsagent.core.agent.exception.AgentException;
+import com.aicoding.opsagent.core.agent.exception.AgentTimeoutException;
+import com.aicoding.opsagent.core.config.OpsAgentProperties;
 import com.aicoding.opsagent.core.dto.DiagnoseRequest;
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.dto.AgentStep;
@@ -23,10 +28,13 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
-import reactor.core.scheduler.Schedulers;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * 智能体对外接口。
@@ -50,11 +58,16 @@ public class AgentController {
     private final FcAgent fcAgent;
     private final ToolRegistry toolRegistry;
     private final ObjectMapper objectMapper;
+    private final OpsAgentProperties properties;
+    private final AgentTaskExecutor agentTaskExecutor;
 
-    public AgentController(FcAgent fcAgent, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
+    public AgentController(FcAgent fcAgent, ToolRegistry toolRegistry, ObjectMapper objectMapper,
+                           OpsAgentProperties properties, AgentTaskExecutor agentTaskExecutor) {
         this.fcAgent = fcAgent;
         this.toolRegistry = toolRegistry;
         this.objectMapper = objectMapper;
+        this.properties = properties;
+        this.agentTaskExecutor = agentTaskExecutor;
     }
 
     /**
@@ -81,19 +94,30 @@ public class AgentController {
                 request.conversationId(), request.question());
         long begin = System.currentTimeMillis();
 
+        if (!agentTaskExecutor.tryAcquire()) {
+            throw new AgentBusyException("诊断任务过多，当前线程池已满，请稍后重试");
+        }
+        CompletableFuture<DiagnoseResponse> future = agentTaskExecutor.submit(
+                () -> fcAgent.diagnose(request.conversationId(), request.question()));
         try {
-            DiagnoseResponse response = fcAgent.diagnose(request.conversationId(), request.question());
+            DiagnoseResponse response = future.get(
+                    properties.totalTimeout().toMillis() + 5000, TimeUnit.MILLISECONDS);
             log.info("诊断完成: status={}, 轮次={}, 总耗时={}ms",
                     response.status(), response.steps(), response.elapsedMs());
             return response;
-        } catch (Exception e) {
-            log.error("诊断执行失败", e);
-            return new DiagnoseResponse(request.conversationId(), request.question(), ENGINE, "ERROR",
-                    "诊断执行失败：" + e.getClass().getSimpleName() + " - " + e.getMessage()
-                            + "\n\n常见原因：1) 没有配置 DEEPSEEK_API_KEY 环境变量；"
-                            + "2) 网络无法访问 api.deepseek.com；3) 账户余额不足。",
-                    0, System.currentTimeMillis() - begin, TokenUsage.ZERO, List.of(), List.of(),
-                    MDC.get("traceId"));
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            throw new AgentTimeoutException(System.currentTimeMillis() - begin, properties.totalTimeout());
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new AgentException("诊断执行失败", cause);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            future.cancel(true);
+            throw new AgentException("诊断被中断", e);
         }
     }
 
@@ -123,8 +147,8 @@ public class AgentController {
      * <h3>实现要点：两件事必须做对</h3>
      * <ol>
      *   <li><b>阻塞循环必须放到独立线程</b>：Function Calling 循环内部是 {@code chatModel.stream().toIterable()}
-     *       这样的阻塞调用，如果直接在 Netty 事件循环线程里跑，会把整个网关/服务的 IO 线程卡死。
-     *       所以用 {@code Schedulers.boundedElastic()}（专门为阻塞任务准备的弹性线程池）来执行。</li>
+     *       这样的阻塞调用，如果直接在 Servlet/Netty 线程里跑，会把线程卡死。
+     *       这里用有界线程池 {@link AgentTaskExecutor} 隔离：并发上限可控，队列满时快速返回 429。</li>
      *   <li><b>客户端断开要能感知</b>：{@code FluxSink.isCancelled()} 会在浏览器关闭连接后变成 true，
      *       我们把它透传给 Agent，让它提前结束循环，避免继续白烧大模型 token。</li>
      * </ol>
@@ -140,28 +164,43 @@ public class AgentController {
         log.info("收到流式诊断请求: conversationId={}, question={}",
                 conversationId, question);
 
-        // 捕获当前（请求）线程里的 traceId：boundedElastic 是另一个线程，MDC 不会自动继承
+        if (!agentTaskExecutor.tryAcquire()) {
+            throw new AgentBusyException("诊断任务过多，当前线程池已满，请稍后重试");
+        }
+
+        // 捕获当前（请求）线程里的 traceId：任务线程池是另一个线程，MDC 不会自动继承
         final String traceId = MDC.get("traceId");
         // Flux.create：由我们自己控制什么时候往下游推数据（适合把阻塞式逻辑桥接成响应式流）
-        return Flux.create(sink -> Schedulers.boundedElastic().schedule(() -> {
-            if (traceId != null) {
-                MDC.put("traceId", traceId);   // 恢复给日志与 Feign 拦截器使用
-            }
-            try {
-                fcAgent.diagnoseStream(conversationId, question, new SseEventSink(sink, traceId));
-                if (!sink.isCancelled()) {
-                    sink.complete();     // 正常结束，SSE 连接关闭
+        return Flux.create(sink -> {
+            // 用有界线程池而不是 boundedElastic：并发上限可控，满了返回 429
+            CompletableFuture<Void> future = agentTaskExecutor.submit(() -> {
+                if (traceId != null) {
+                    MDC.put("traceId", traceId);   // 恢复给日志与 Feign 拦截器使用
                 }
-            } catch (Exception e) {
-                log.error("流式诊断异常", e);
-                if (!sink.isCancelled()) {
-                    sink.next(event("error", toJson(Map.of("message", "诊断异常：" + e.getMessage()))));
+                try {
+                    fcAgent.diagnoseStream(conversationId, question, new SseEventSink(sink, traceId));
+                    if (!sink.isCancelled()) {
+                        sink.complete();     // 正常结束，SSE 连接关闭
+                    }
+                } catch (Exception e) {
+                    log.error("流式诊断异常", e);
+                    if (!sink.isCancelled()) {
+                        sink.next(event("error", toJson(Map.of("message", "诊断异常：" + e.getMessage()))));
+                        sink.complete();
+                    }
+                } finally {
+                    MDC.remove("traceId");
+                }
+                return null;
+            });
+            future.whenComplete((ignored, error) -> {
+                if (error != null && !sink.isCancelled()) {
+                    log.error("流式诊断任务异常", error);
+                    sink.next(event("error", toJson(Map.of("message", "诊断异常：" + error.getMessage()))));
                     sink.complete();
                 }
-            } finally {
-                MDC.remove("traceId");
-            }
-        }));
+            });
+        });
     }
 
     /** 查看工具注册表：这些就是智能体当前"会用的工具"，也是喂给大模型的提示词内容 */

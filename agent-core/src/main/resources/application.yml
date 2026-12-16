@@ -99,6 +99,22 @@ ops-agent:
     max-steps: 6
     # 对话记忆保留最近几轮问答
     memory-max-turns: 5
+    # 单次诊断总超时（软超时：每轮、每个流式分片、每次工具调用前检查）
+    total-timeout: 60s
+    # 模型调用重试：只重试 429/5xx/超时/连接错误，退避等待也受总超时约束
+    retry:
+      max-attempts: 3
+      initial-backoff: 500ms
+      max-backoff: 5s
+    # 上下文预算：超过预算时按"轮次单元"裁剪，保证 assistant(tool_calls) 与 tool 响应成对
+    context:
+      max-tokens: 12000
+      keep-recent-messages: 8
+    # 诊断任务线程池：有界队列，满了直接拒绝 → 429（背压）
+    executor:
+      core-size: 4
+      max-size: 8
+      queue-capacity: 32
   feign:
     # 本地调试用：填写后 Feign 直连该地址，不再走 Nacos 服务发现。
     # 留空 = 走服务发现（正常微服务部署方式）。

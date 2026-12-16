@@ -1,7 +1,9 @@
 package com.aicoding.opsagent.core;
 
+import com.aicoding.opsagent.core.config.OpsAgentProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.cloud.openfeign.EnableFeignClients;
 
 /**
@@ -14,6 +16,7 @@ import org.springframework.cloud.openfeign.EnableFeignClients;
  */
 @SpringBootApplication
 @EnableFeignClients(basePackages = "com.aicoding.opsagent.core.feign")
+@EnableConfigurationProperties(OpsAgentProperties.class)
 public class AgentCoreApplication {
 
     public static void main(String[] args) {

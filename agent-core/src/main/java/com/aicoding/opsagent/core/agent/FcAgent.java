@@ -4,6 +4,12 @@ import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.dto.AgentStep;
 import com.aicoding.opsagent.core.dto.TokenUsage;
 import com.aicoding.opsagent.core.dto.ToolInvocation;
+import com.aicoding.opsagent.core.agent.context.ContextTrimmer;
+import com.aicoding.opsagent.core.agent.exception.AgentException;
+import com.aicoding.opsagent.core.agent.exception.AgentTimeoutException;
+import com.aicoding.opsagent.core.agent.exception.ModelCallException;
+import com.aicoding.opsagent.core.agent.retry.RetryPolicy;
+import com.aicoding.opsagent.core.config.OpsAgentProperties;
 import com.aicoding.opsagent.core.memory.ConversationMemory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,13 +25,13 @@ import org.springframework.ai.chat.model.MessageAggregator;
 import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -71,6 +77,7 @@ public class FcAgent {
     private final ChatModel chatModel;
     private final ToolRegistry toolRegistry;
     private final ConversationMemory conversationMemory;
+    private final OpsAgentProperties properties;
 
     /** 最大轮次（大模型调用轮数上限） */
     private final int maxSteps;
@@ -78,11 +85,12 @@ public class FcAgent {
     public FcAgent(ChatModel chatModel,
                    ToolRegistry toolRegistry,
                    ConversationMemory conversationMemory,
-                   @Value("${ops-agent.agent.max-steps:6}") int maxSteps) {
+                   OpsAgentProperties properties) {
         this.chatModel = chatModel;
         this.toolRegistry = toolRegistry;
         this.conversationMemory = conversationMemory;
-        this.maxSteps = maxSteps;
+        this.properties = properties;
+        this.maxSteps = properties.maxSteps();
     }
 
     // ==================== 同步版 ====================
@@ -95,6 +103,7 @@ public class FcAgent {
      */
     public DiagnoseResponse diagnose(String conversationId, String question) {
         long begin = System.currentTimeMillis();
+        RunContext ctx = newRunContext(begin);
         List<AgentStep> trace = new ArrayList<>();
         List<ToolInvocation> toolInvocations = new ArrayList<>();
         UsageCounter usage = new UsageCounter();
@@ -108,12 +117,16 @@ public class FcAgent {
         ChatOptions toolsOptions = toolOptions();
 
         for (int step = 1; step <= maxSteps; step++) {
+            checkDeadline(ctx);
+            // 超过 token 预算时裁剪历史（按轮次单元，不拆散 tool_calls 与其响应）
+            messages = ContextTrimmer.trim(messages, properties.context().maxTokens(),
+                    properties.context().keepRecentMessages());
             log.info("===== FC 第 {}/{} 轮，开始调用大模型 =====", step, maxSteps);
 
             long llmBegin = System.nanoTime();
-            ChatResponse response = chatModel.call(new Prompt(messages, toolsOptions));
+            ChatResponse response = callModel(messages, toolsOptions, usage, ctx);
             long llmMs = elapsedMs(llmBegin);
-            usage.add(response);
+            checkDeadline(ctx);
             AssistantMessage assistant = response.getResult().getOutput();
             String text = assistant.getText();
             List<AssistantMessage.ToolCall> toolCalls = assistant.getToolCalls();
@@ -134,6 +147,7 @@ public class FcAgent {
             messages.add(assistant);
             List<ToolResponseMessage.ToolResponse> toolResponses = new ArrayList<>();
             for (AssistantMessage.ToolCall toolCall : toolCalls) {
+                checkDeadline(ctx);
                 log.info("第 {} 轮 模型发起工具调用: {}({})",
                         step, toolCall.name(), toolCall.arguments());
                 // 工具执行失败也会得到一句错误文本 Observation，不会打断循环，
@@ -152,7 +166,7 @@ public class FcAgent {
 
         // ---------- 轮次用尽仍未收敛：强制收尾，保证接口永远有结果返回 ----------
         log.warn("已达最大轮次 {}，强制模型给出结论", maxSteps);
-        return forceFinalAnswer(conversationId, question, messages, trace, begin, null, usage, toolInvocations);
+        return forceFinalAnswer(conversationId, question, messages, trace, begin, null, usage, toolInvocations, ctx);
     }
 
     // ==================== 流式版 ====================
@@ -167,6 +181,7 @@ public class FcAgent {
      */
     public DiagnoseResponse diagnoseStream(String conversationId, String question, AgentEventSink sink) {
         long begin = System.currentTimeMillis();
+        RunContext ctx = newRunContext(begin);
         List<AgentStep> trace = new ArrayList<>();
         List<ToolInvocation> toolInvocations = new ArrayList<>();
         UsageCounter usage = new UsageCounter();
@@ -184,11 +199,15 @@ public class FcAgent {
                     log.info("客户端已断开，Function Calling 流式循环提前结束（第 {} 轮）", step);
                     return null;
                 }
+                checkDeadline(ctx);
+                messages = ContextTrimmer.trim(messages, properties.context().maxTokens(),
+                        properties.context().keepRecentMessages());
                 log.info("===== FC 流式 第 {}/{} 轮 =====", step, maxSteps);
 
                 long llmBegin = System.nanoTime();
-                ChatResponse full = streamAssistant(messages, toolsOptions, sink, usage);
+                ChatResponse full = streamModel(messages, toolsOptions, sink, usage, ctx);
                 long llmMs = elapsedMs(llmBegin);
+                checkDeadline(ctx);
                 sink.onRound(step, llmMs);
                 AssistantMessage assistant = full.getResult().getOutput();
                 String text = assistant.getText();
@@ -216,6 +235,7 @@ public class FcAgent {
                         log.info("客户端已断开，停止执行剩余工具调用");
                         return null;
                     }
+                    checkDeadline(ctx);
                     sink.onToolStart(step, toolCall.name(), toolCall.arguments());
                     ToolExecution execution = toolRegistry.executeWithStats(toolCall.name(), toolCall.arguments());
                     ToolInvocation invocation = new ToolInvocation(toolCall.name(),
@@ -236,11 +256,18 @@ public class FcAgent {
             // ---- 轮次用尽：流式强制收尾 ----
             log.warn("已达最大轮次 {}，流式强制模型给出结论", maxSteps);
             return forceFinalAnswer(conversationId, question, messages, trace, begin, sink,
-                    usage, toolInvocations);
+                    usage, toolInvocations, ctx);
 
         } catch (Exception e) {
             if (e instanceof CancellationException) {
                 log.info("客户端断开连接，Function Calling 流式诊断结束");
+                return null;
+            }
+            if (e instanceof AgentTimeoutException) {
+                log.warn("流式诊断超时: {}", e.getMessage());
+                if (!sink.isCancelled()) {
+                    sink.onError("诊断超时：" + e.getMessage());
+                }
                 return null;
             }
             log.error("流式诊断失败", e);
@@ -258,7 +285,7 @@ public class FcAgent {
      * 只是多挂了回调；流结束时回调把聚合好的 {@link ChatResponse} 塞进 {@code aggregated}。
      */
     private ChatResponse streamAssistant(List<Message> messages, ChatOptions options, AgentEventSink sink,
-                                        UsageCounter usage) {
+                                        UsageCounter usage, RunContext ctx, AtomicBoolean emitted) {
         Prompt prompt = (options == null) ? new Prompt(messages) : new Prompt(messages, options);
         Flux<ChatResponse> flux = chatModel.stream(prompt);
 
@@ -270,12 +297,14 @@ public class FcAgent {
             if (sink.isCancelled()) {
                 throw new CancellationException("客户端已断开，停止 Function Calling 流式输出");
             }
+            checkDeadline(ctx);
             if (chunk == null || chunk.getResult() == null || chunk.getResult().getOutput() == null) {
                 continue;
             }
             String delta = chunk.getResult().getOutput().getText();
             if (delta != null && !delta.isEmpty()) {
                 sink.onToken(delta);
+                emitted.set(true);
             }
             if (chunk.getMetadata() != null) {
                 TokenUsage chunkUsage = TokenUsage.from(chunk.getMetadata().getUsage());
@@ -302,17 +331,20 @@ public class FcAgent {
     private DiagnoseResponse forceFinalAnswer(String conversationId, String question,
                                               List<Message> messages, List<AgentStep> trace,
                                               long begin, AgentEventSink sink,
-                                              UsageCounter usage, List<ToolInvocation> toolInvocations) {
+                                              UsageCounter usage, List<ToolInvocation> toolInvocations,
+                                              RunContext ctx) {
+        messages = ContextTrimmer.trim(messages, properties.context().maxTokens(),
+                properties.context().keepRecentMessages());
         messages.add(new UserMessage(MAX_STEPS_PROMPT));
+        checkDeadline(ctx);
 
         String answer;
         long llmBegin = System.nanoTime();
         if (sink == null) {
-            ChatResponse response = chatModel.call(new Prompt(messages));
-            usage.add(response);
+            ChatResponse response = callModel(messages, null, usage, ctx);
             answer = response.getResult().getOutput().getText();
         } else {
-            ChatResponse full = streamAssistant(messages, null, sink, usage);
+            ChatResponse full = streamModel(messages, null, sink, usage, ctx);
             answer = full.getResult().getOutput().getText();
         }
         long llmMs = elapsedMs(llmBegin);
@@ -335,6 +367,89 @@ public class FcAgent {
             sink.onDone(response);
         }
         return response;
+    }
+
+    // ==================== 模型调用：超时 / 重试 / 流式 ====================
+
+    /** 一次请求的运行上下文：请求开始时间 + 总超时截止点 */
+    private record RunContext(long beginMillis, long deadlineNanos) {
+    }
+
+    private RunContext newRunContext(long beginMillis) {
+        return new RunContext(beginMillis, System.nanoTime() + properties.totalTimeout().toNanos());
+    }
+
+    private void checkDeadline(RunContext ctx) {
+        if (System.nanoTime() > ctx.deadlineNanos()) {
+            throw new AgentTimeoutException(System.currentTimeMillis() - ctx.beginMillis(),
+                    properties.totalTimeout());
+        }
+    }
+
+    private void sleepBackoff(long backoffMs, RunContext ctx) {
+        long remainingMs = (ctx.deadlineNanos() - System.nanoTime()) / 1_000_000;
+        if (remainingMs <= 0) {
+            throw new AgentTimeoutException(System.currentTimeMillis() - ctx.beginMillis(),
+                    properties.totalTimeout());
+        }
+        try {
+            Thread.sleep(Math.min(backoffMs, remainingMs));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AgentException("重试等待被中断", e);
+        }
+    }
+
+    /** 同步调用模型：可重试异常按指数退避重试，耗尽或不可重试包装成 ModelCallException */
+    private ChatResponse callModel(List<Message> messages, ChatOptions options, UsageCounter usage, RunContext ctx) {
+        Prompt prompt = (options == null) ? new Prompt(messages) : new Prompt(messages, options);
+        int maxAttempts = properties.retry().maxAttempts();
+        long backoffMs = properties.retry().initialBackoff().toMillis();
+        for (int attempt = 1; ; attempt++) {
+            checkDeadline(ctx);
+            try {
+                ChatResponse response = chatModel.call(prompt);
+                checkDeadline(ctx);
+                usage.add(response);
+                return response;
+            } catch (AgentTimeoutException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                boolean canRetry = attempt < maxAttempts && RetryPolicy.isRetryable(e);
+                if (!canRetry) {
+                    throw new ModelCallException("模型调用失败（已尝试 " + attempt + " 次）：" + e.getMessage(), e);
+                }
+                log.warn("模型调用第 {} 次失败，{}ms 后重试: {}", attempt, backoffMs, e.getMessage());
+                sleepBackoff(backoffMs, ctx);
+                backoffMs = Math.min(backoffMs * 2, properties.retry().maxBackoff().toMillis());
+            }
+        }
+    }
+
+    /** 流式调用模型：只有在尚未吐出任何 token 时才重试，避免前端看到重复内容 */
+    private ChatResponse streamModel(List<Message> messages, ChatOptions options, AgentEventSink sink,
+                                     UsageCounter usage, RunContext ctx) {
+        int maxAttempts = properties.retry().maxAttempts();
+        long backoffMs = properties.retry().initialBackoff().toMillis();
+        for (int attempt = 1; ; attempt++) {
+            checkDeadline(ctx);
+            AtomicBoolean emitted = new AtomicBoolean(false);
+            try {
+                return streamAssistant(messages, options, sink, usage, ctx, emitted);
+            } catch (CancellationException e) {
+                throw e;
+            } catch (AgentTimeoutException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                boolean canRetry = !emitted.get() && attempt < maxAttempts && RetryPolicy.isRetryable(e);
+                if (!canRetry) {
+                    throw new ModelCallException("模型流式调用失败（已尝试 " + attempt + " 次）：" + e.getMessage(), e);
+                }
+                log.warn("流式模型调用第 {} 次失败，{}ms 后重试: {}", attempt, backoffMs, e.getMessage());
+                sleepBackoff(backoffMs, ctx);
+                backoffMs = Math.min(backoffMs * 2, properties.retry().maxBackoff().toMillis());
+            }
+        }
     }
 
     // ==================== 工具与提示词 ====================
