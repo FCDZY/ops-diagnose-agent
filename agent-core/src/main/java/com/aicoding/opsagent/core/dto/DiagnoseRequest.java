@@ -1,5 +1,8 @@
 package com.aicoding.opsagent.core.dto;
 
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+
 /**
  * 诊断请求。
  *
@@ -10,7 +13,10 @@ package com.aicoding.opsagent.core.dto;
  * @param question       用户的自然语言运维提问，例如"帮我查短链接服务最近5分钟报错，定位根因"
  */
 public record DiagnoseRequest(
+        @Size(max = 64, message = "conversationId 最长 64 个字符")
         String conversationId,
+        @NotBlank(message = "question 不能为空，请传入自然语言运维提问")
+        @Size(max = 500, message = "question 最长 500 个字符")
         String question
 ) {
 }

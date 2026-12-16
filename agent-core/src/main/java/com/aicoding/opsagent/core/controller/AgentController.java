@@ -11,10 +11,10 @@ import com.aicoding.opsagent.core.config.OpsAgentProperties;
 import com.aicoding.opsagent.core.dto.DiagnoseRequest;
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.dto.AgentStep;
-import com.aicoding.opsagent.core.dto.TokenUsage;
 import com.aicoding.opsagent.core.dto.ToolInfo;
 import com.aicoding.opsagent.core.dto.ToolInvocation;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -52,9 +52,6 @@ public class AgentController {
 
     private static final Logger log = LoggerFactory.getLogger(AgentController.class);
 
-    /** 诊断引擎固定为原生 Function Calling，响应元数据里的 engine 字段也固定为它 */
-    private static final String ENGINE = "fc";
-
     private final FcAgent fcAgent;
     private final ToolRegistry toolRegistry;
     private final ObjectMapper objectMapper;
@@ -81,15 +78,7 @@ public class AgentController {
      * </pre>
      */
     @PostMapping("/diagnose")
-    public DiagnoseResponse diagnose(@RequestBody DiagnoseRequest request) {
-        if (request == null || request.question() == null || request.question().isBlank()) {
-            // 即使参数不合法，也返回结构完整的 DiagnoseResponse，
-            // 调用方（以及以后接的前端）只处理一种响应结构，不用再区分错误格式
-            return new DiagnoseResponse(request == null ? null : request.conversationId(),
-                    null, ENGINE, "ERROR", "question 不能为空，请传入自然语言运维提问。",
-                    0, 0L, TokenUsage.ZERO, List.of(), List.of(), MDC.get("traceId"));
-        }
-
+    public DiagnoseResponse diagnose(@Valid @RequestBody DiagnoseRequest request) {
         log.info("收到诊断请求: conversationId={}, question={}",
                 request.conversationId(), request.question());
         long begin = System.currentTimeMillis();
@@ -154,13 +143,9 @@ public class AgentController {
      * </ol>
      */
     @PostMapping(value = "/diagnose/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<ServerSentEvent<String>> diagnoseStream(@RequestBody DiagnoseRequest request) {
-        String conversationId = request == null ? null : request.conversationId();
-        String question = request == null ? null : request.question();
-
-        if (question == null || question.isBlank()) {
-            return Flux.just(event("error", "{\"message\":\"question 不能为空\"}"));
-        }
+    public Flux<ServerSentEvent<String>> diagnoseStream(@Valid @RequestBody DiagnoseRequest request) {
+        String conversationId = request.conversationId();
+        String question = request.question();
         log.info("收到流式诊断请求: conversationId={}, question={}",
                 conversationId, question);
 
