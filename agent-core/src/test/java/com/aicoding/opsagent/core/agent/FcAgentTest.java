@@ -2,7 +2,6 @@ package com.aicoding.opsagent.core.agent;
 
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.memory.ConversationMemory;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.model.ChatModel;
@@ -18,10 +17,11 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * ReAct 循环单元测试：用脚本化的假 ChatModel 替代真实大模型 API，
- * 这样测试既不花钱、也不依赖网络，还能精确控制模型每一轮返回什么。
+ * Function Calling 引擎单元测试：用脚本化的假 ChatModel 替代真实大模型 API。
+ * 假模型按脚本依次返回 AssistantMessage —— 要么携带 tool_calls（发起工具调用），
+ * 要么只有文本（最终报告）。测试不花钱、不依赖网络，还能精确控制每一轮模型返回什么。
  */
-class ReActAgentTest {
+class FcAgentTest {
 
     private static OpsTool fakeTool(String name, String observation) {
         return new OpsTool() {
@@ -52,21 +52,21 @@ class ReActAgentTest {
         };
     }
 
-    /** 按脚本依次返回预置文本的假模型 */
+    /** 按脚本依次返回预置消息的假模型（同步与流式共用同一份脚本） */
     private static final class ScriptedChatModel implements ChatModel {
 
-        private final Deque<String> replies = new ArrayDeque<>();
+        private final Deque<AssistantMessage> replies = new ArrayDeque<>();
 
-        ScriptedChatModel(String... replies) {
+        ScriptedChatModel(AssistantMessage... replies) {
             this.replies.addAll(List.of(replies));
         }
 
         @Override
         public ChatResponse call(Prompt prompt) {
-            String text = replies.isEmpty()
-                    ? "{\"thought\":\"结束\",\"finalAnswer\":\"默认结论\"}"
+            AssistantMessage message = replies.isEmpty()
+                    ? new AssistantMessage("默认结论")
                     : replies.poll();
-            return new ChatResponse(List.of(new Generation(new AssistantMessage(text))));
+            return new ChatResponse(List.of(new Generation(message)));
         }
 
         @Override
@@ -75,19 +75,29 @@ class ReActAgentTest {
         }
     }
 
+    /** 构造一条"模型请求调用工具"的 AssistantMessage */
+    private static AssistantMessage toolCallReply(String toolName, String arguments) {
+        AssistantMessage.ToolCall call = new AssistantMessage.ToolCall(
+                "call-1", "function", toolName, arguments);
+        return AssistantMessage.builder()
+                .content("")
+                .toolCalls(List.of(call))
+                .build();
+    }
+
     @Test
     void callsToolThenProducesFinalAnswer() {
         ScriptedChatModel model = new ScriptedChatModel(
-                "{\"thought\":\"先查日志\",\"action\":\"search_logs\",\"actionInput\":{\"serviceName\":\"shortlink-service\"}}",
-                "{\"thought\":\"信息够了\",\"action\":\"\",\"finalAnswer\":\"## 根因\\nRedis 命令超时\"}");
+                toolCallReply("search_logs", "{\"serviceName\":\"shortlink-service\"}"),
+                new AssistantMessage("## 根因\nRedis 命令超时"));
         ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测：ERROR Redis timeout")));
         ConversationMemory memory = new ConversationMemory(5);
-        ReActAgent agent = new ReActAgent(model, registry, memory, new ObjectMapper(), 6);
+        FcAgent agent = new FcAgent(model, registry, memory, 6);
 
         DiagnoseResponse response = agent.diagnose("conv-1", "短链接服务最近报什么错");
 
         assertThat(response.status()).isEqualTo("FINISHED");
-        assertThat(response.engine()).isEqualTo("react");
+        assertThat(response.engine()).isEqualTo("fc");
         assertThat(response.steps()).isEqualTo(2);
         assertThat(response.answer()).contains("Redis 命令超时");
         assertThat(response.trace()).hasSize(2);
@@ -106,10 +116,10 @@ class ReActAgentTest {
     @Test
     void reachesMaxStepsAndForcesFinalAnswer() {
         ScriptedChatModel model = new ScriptedChatModel(
-                "{\"thought\":\"查日志\",\"action\":\"search_logs\",\"actionInput\":{}}",
-                "根因是 Redis 超时");
+                toolCallReply("search_logs", "{}"),
+                new AssistantMessage("根因是 Redis 超时"));
         ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测")));
-        ReActAgent agent = new ReActAgent(model, registry, new ConversationMemory(5), new ObjectMapper(), 1);
+        FcAgent agent = new FcAgent(model, registry, new ConversationMemory(5), 1);
 
         DiagnoseResponse response = agent.diagnose("conv-2", "短链报错");
 
@@ -120,28 +130,14 @@ class ReActAgentTest {
     }
 
     @Test
-    void malformedModelOutputBecomesFinalAnswer() {
-        ScriptedChatModel model = new ScriptedChatModel("这不是 JSON");
-        ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测")));
-        ReActAgent agent = new ReActAgent(model, registry, new ConversationMemory(5), new ObjectMapper(), 6);
-
-        DiagnoseResponse response = agent.diagnose("conv-3", "短链报错");
-
-        assertThat(response.status()).isEqualTo("FINISHED");
-        assertThat(response.answer()).isEqualTo("这不是 JSON");
-        assertThat(response.trace()).hasSize(1);
-        assertThat(response.trace().get(0).action()).isNull();
-    }
-
-    @Test
     void unknownToolIsReportedAsFailedObservation() {
         ScriptedChatModel model = new ScriptedChatModel(
-                "{\"thought\":\"调不存在的工具\",\"action\":\"nope\",\"actionInput\":{}}",
-                "{\"thought\":\"ok\",\"finalAnswer\":\"结论\"}");
+                toolCallReply("nope", "{}"),
+                new AssistantMessage("结论"));
         ToolRegistry registry = new ToolRegistry(List.of(fakeTool("search_logs", "观测")));
-        ReActAgent agent = new ReActAgent(model, registry, new ConversationMemory(5), new ObjectMapper(), 6);
+        FcAgent agent = new FcAgent(model, registry, new ConversationMemory(5), 6);
 
-        DiagnoseResponse response = agent.diagnose("conv-4", "短链报错");
+        DiagnoseResponse response = agent.diagnose("conv-3", "短链报错");
 
         assertThat(response.trace().get(0).action()).isEqualTo("nope");
         assertThat(response.trace().get(0).toolSuccess()).isFalse();

@@ -46,7 +46,7 @@ public class ToolRegistry {
      *
      * <p>注意这个方法<b>永远不会抛异常</b>：
      * 工具不存在、远程服务挂了、参数格式不对，都会被转成一句"错误：xxx"的文本返回。
-     * 原因：在 ReAct 循环里，工具的执行结果会作为 Observation 回灌给大模型，
+     * 原因：在 Agent 循环里，工具的执行结果会作为 Observation 回灌给大模型，
      * 把错误也当成一种观测结果，模型才有机会自己纠正（换个工具、换个参数）。
      * 如果这里直接抛异常，整个循环就断了，Agent 也就失去了"自省"的能力。
      */
@@ -114,8 +114,8 @@ public class ToolRegistry {
     }
 
     /**
-     * 把注册表里的工具翻译成 Spring AI 的 {@link ToolCallback}（原生 Function Calling 的 tools 协议用）。
-     * 手写 ReAct 用 {@link #describeAll()} 的提示词版本，两条链路共用同一份 {@link OpsTool} 定义。
+     * 把注册表里的工具翻译成 Spring AI 的 {@link ToolCallback}（Function Calling 的 tools 协议用）。
+     * {@link #describeAll()} 是提示词/自检用的文本版清单，与 asToolCallbacks() 共用同一份 {@link OpsTool} 定义。
      */
     public List<ToolCallback> asToolCallbacks() {
         return tools.values().stream()

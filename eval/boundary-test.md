@@ -14,7 +14,7 @@
 | 工具超时（read-timeout 15s） | HTTP 200 + 错误 Observation，不抛 500 | 15.06s |
 | 工具不可用（连接被拒） | HTTP 200 + 错误 Observation | 0.02s |
 | 日志服务不可用 + 完整诊断 | `FINISHED`，报告如实说明「日志不可用」 | 5 轮 / 23.4s |
-| max-steps=1（ReAct） | 强制收敛，`MAX_STEPS_REACHED` | 2 轮 / 12.4s / 3753 字 |
+| max-steps=1（ReAct，历史） | 强制收敛，`MAX_STEPS_REACHED` | 2 轮 / 12.4s / 3753 字 |
 | max-steps=1（FC） | 强制收敛，一轮并行 2 个 tool_call | 2 轮 / 12.1s / 4398 字 |
 
 ## 二、实验 A：负样本拒答
@@ -96,11 +96,12 @@ POST http://127.0.0.1:19999/api/logs/search。可以尝试调整参数或改用�
 
 ## 四、实验 C：max-steps 强制收敛
 
-临时实例 `--ops-agent.react.max-steps=1`，问题：`短链接服务最近 5 分钟报错，帮我定位根因`。
+临时实例 `--ops-agent.agent.max-steps=1`，问题：`短链接服务最近 5 分钟报错，帮我定位根因`。
+（历史实验中 ReAct / FC 两个引擎均如此验证；当前 main 仅保留 FC）
 
 | 引擎 | status | steps | 耗时 | 报告字数 | trace |
 |------|--------|-------|------|----------|-------|
-| ReAct | `MAX_STEPS_REACHED` | 2 | 12.4s | 3753 | step1 查日志；step2「达到最大轮次，强制收敛」 |
+| ReAct（历史） | `MAX_STEPS_REACHED` | 2 | 12.4s | 3753 | step1 查日志；step2「达到最大轮次，强制收敛」 |
 | FC | `MAX_STEPS_REACHED` | 2 | 12.1s | 4398 | step1 两个并行 `search_logs`（各一条 trace）；step2 强制收敛 |
 
 - 收敛方式：`forceFinalAnswer()` **不带 tools** 再调一次模型，提示基于已有 Observation 输出完整 `finalAnswer`；
@@ -122,8 +123,8 @@ POST http://127.0.0.1:19999/api/logs/search。可以尝试调整参数或改用�
 > 工具挂，我把日志服务指向一个只连不回的端口模拟读超时：Feign 15 秒超时抛异常，但 `ToolRegistry` 把这个异常转成
 > 一段「错误：工具 search_logs 执行失败…可以尝试调整参数或改用其他工具」的 Observation 回灌给模型，HTTP 仍然是 200，没有 500；
 > 真实跑一次诊断，模型看到日志不可用后重试、又转向知识库，5 轮 23 秒，最后报告第一句就是「未能取得任何业务日志，实际观测到的唯一异常是日志检索接口不可用」。
-> 轮次上限我用 `max-steps=1` 验证：ReAct 和 FC 都在强制收敛那轮输出完整报告，状态是 `MAX_STEPS_REACHED`；
-> FC 还顺带验证了一轮并行多个 tool_call 时，`steps` 必须按 LLM 轮数算，不能按 trace 条数算。
+> 轮次上限我用 `max-steps=1` 验证：Function Calling 引擎在强制收敛那轮输出完整报告，状态是 `MAX_STEPS_REACHED`；
+> 一轮并行多个 tool_call 时，`steps` 按 LLM 轮数算，不能按 trace 条数算（历史双引擎对照里 ReAct 也同样验证过）。
 > 我也说局限：目前只做到「异常转 Observation」，还没接熔断和退避，模型会真的重试；负样本拒答也受 Mock 日志影响——
 > Q18 到 Q20 明明越界，但 Mock 日志永远返回固定故障链，模型会被误导，所以不是模型不听话，而是测试数据要真实、工具要学会表达「无数据」。」
 
@@ -147,8 +148,8 @@ curl.exe -s -X POST "http://127.0.0.1:8091/api/agent/tools/search_logs/invoke" `
 # 3) max-steps 强制收敛
 java -jar agent-core/target/agent-core-1.0.0.jar `
   --server.port=8091 --spring.cloud.nacos.discovery.register-enabled=false `
-  --ops-agent.react.max-steps=1
-curl.exe -s -X POST "http://127.0.0.1:8091/api/agent/diagnose?engine=react" `
+  --ops-agent.agent.max-steps=1
+curl.exe -s -X POST "http://127.0.0.1:8091/api/agent/diagnose" `
   -H "Content-Type: application/json; charset=utf-8" `
   --data-binary '{"conversationId":"boundary-max-steps","question":"短链接服务最近 5 分钟报错，帮我定位根因"}'
 ```

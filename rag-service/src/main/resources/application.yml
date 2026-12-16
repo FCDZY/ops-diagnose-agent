@@ -106,6 +106,10 @@ management:
       show-details: always
 
 logging:
+  # 统一用 UTF-8 输出日志：Windows 默认 GBK，与 IDEA 控制台解码不一致会导致中文乱码
+  charset:
+    console: UTF-8
+    file: UTF-8
   level:
     com.aicoding.opsagent.rag: DEBUG
     # 打开 SQL 日志，能看到每次检索实际执行的 SQL 和参数（联调神器）

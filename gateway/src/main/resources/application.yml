@@ -99,6 +99,10 @@ management:
       show-details: always
 
 logging:
+  # 统一用 UTF-8 输出日志：Windows 默认 GBK，与 IDEA 控制台解码不一致会导致中文乱码
+  charset:
+    console: UTF-8
+    file: UTF-8
   level:
     com.aicoding.opsagent.gateway: DEBUG
     org.springframework.cloud.gateway: INFO

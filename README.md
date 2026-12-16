@@ -4,7 +4,7 @@
 
 **用自然语言提问，让 AI 智能体自主查日志、查知识库，输出带证据链的故障诊断报告**
 
-Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · ReAct Agent · OpenFeign · Nacos · SSE
+Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · Function Calling Agent · OpenFeign · Nacos · SSE
 
 </div>
 
@@ -18,7 +18,7 @@ Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · ReAct Agent · OpenFeign
 
 > "帮我查短链接服务最近 5 分钟为什么大量报错，定位根因"
 
-后端智能体以 **ReAct（Reasoning + Acting）模式**自主工作：
+后端智能体以 **Function Calling（原生工具调用）模式**自主工作（模型返回 `tool_calls`，由智能体循环执行工具并回灌结果）：
 
 ```
 第 1 轮  查 ERROR 日志    → 发现 HikariPool 连接池耗尽、接口 500
@@ -49,9 +49,9 @@ Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · ReAct Agent · OpenFeign
                              │ /api/agent/**
                              ▼
       ┌──────────────────────────────────────────────┐
-      │  agent-core :8081    ReAct Agent 核心          │
+      │  agent-core :8081    FC Agent 核心             │
       │                                                │
-      │   ReActAgent ──► ToolRegistry ──► ChatModel    │
+      │   FcAgent ─────► ToolRegistry ──► ChatModel    │
       │        │              │            (DeepSeek)  │
       │        │      ┌───────┴────────┐               │
       │        │      ▼                ▼               │
@@ -75,7 +75,7 @@ Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · ReAct Agent · OpenFeign
 | 模块 | 端口 | 职责 | 技术要点 |
 |---|---|---|---|
 | **agent-gateway** | 8080 | 统一入口、路由、限流、鉴权、SSE 透传 | Gateway WebFlux、自定义 `GlobalFilter` |
-| **agent-core** | 8081 | 智能体编排、工具注册与执行、报告生成 | Spring AI、双引擎（手写 ReAct + 原生 Function Calling）、OpenFeign |
+| **agent-core** | 8081 | 智能体编排、工具注册与执行、报告生成 | Spring AI、原生 Function Calling、OpenFeign |
 | **log-service** | 8082 | 采集并检索被监控业务的日志 | Spring MVC、Mock ES（内存合成） |
 | **rag-service** | 8083 | 运维知识库存储与三模式检索 | Spring MVC、JdbcTemplate、MySQL/H2、Jieba、Redis Stack 向量库 |
 
@@ -83,9 +83,9 @@ Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · ReAct Agent · OpenFeign
 
 ## 核心设计（面试重点）
 
-**① 手写 ReAct 循环，而不是用框架的自动工具调用**
+**① 手写 Function Calling 循环，而不是用框架的自动工具执行**
 
-框架的 `@Tool` 自动调用会把 Thought/Action/Observation 藏在内部。手写循环换来 **可审计**（每一步都在返回的 `trace` 里）、**可控**（轮次上限、提示词、降级策略）、**可讲**（能一行行解释 Agent 怎么运转）。
+模型返回原生 `tool_calls`，但**循环仍由我们掌控**：`ToolCallingChatOptions.builder().internalToolExecutionEnabled(false)` 关掉框架自动执行，由 `FcAgent` 逐轮执行工具、拼接工具结果消息并回灌模型。换来 **可审计**（每一步都在返回的 `trace` 里，含 `llmMs/toolMs/toolSuccess`）、**可控**（轮次上限、提示词、降级策略）、**可讲**（能一行行解释 Agent 怎么运转）。
 
 **② 工具注册 = Spring 集合注入 + Map 索引**
 
@@ -95,7 +95,7 @@ public ToolRegistry(List<OpsTool> opsTools) {   // Spring 注入所有工具实�
 }
 ```
 
-新增能力 = 新增一个 `@Component`，ReAct 主循环**一行都不用改**（开闭原则）。
+新增能力 = 新增一个 `@Component`，Agent 主循环**一行都不用改**（开闭原则）。
 
 **③ 工具要为大模型的上下文预算负责**
 
@@ -113,9 +113,9 @@ log-service 返回的完整 JSON 含 `traceId/logger/thread`，10 条日志就�
 
 官方 `RequestRateLimiter` 依赖 Redis。自研零依赖，但**多实例部署时每个实例各限各的，集群下不准**——这个局限我在代码注释和文档里都主动标注了。
 
-**⑦ 同一套工具，两种协议：文本 ReAct 与原生 Function Calling 并列**
+**⑦ 演进：从手写 ReAct 到原生 Function Calling（有数据支撑的取舍）**
 
-`DiagnosisEngine` 接口隔离两种引擎：`ReActAgent`（文本 JSON 协议，每轮一个动作、完全可审计）与 `FcAgent`（原生 `tool_calls`，框架负责 schema、模型可并行调多个工具）。两者共用同一份 `OpsTool` 定义：`ToolRegistry.asToolCallbacks()` 把 `OpsTool` 适配成 `ToolCallback`，一种工具定义，两种协议使用。`POST /api/agent/diagnose?engine=react|fc` 切换（默认 react），`GET /api/agent/engines` 列出可用引擎。
+P1 阶段曾在同一套 `OpsTool` 定义上并列实现两种协议：手写文本 ReAct 与原生 Function Calling（`ToolRegistry.asToolCallbacks()` 把 `OpsTool` 适配成 `ToolCallback`）。20 题同题对照（`eval/e2e-compare.md`）：FC 工具召回 100% vs ReAct 94.1%，平均工具调用 9.4 vs 4.45 次，P95 22.1s vs 24.5s。为减少双引擎维护成本，最终只保留 **Function Calling**（分支 `refactor/fc-only`），响应里的 `engine` 字段固定为 `"fc"`；历史对照数据保留在 `eval/` 中作为演进证据。
 
 **⑧ 检索三模式：keyword / vector / hybrid，用评测集说话**
 
@@ -147,7 +147,7 @@ mvn clean package -DskipTests
 .\scripts\demo.cmd -Llm mock
 ```
 
-脚本会自动构建、启动 4 个服务 + Mock 大模型，并跑完 9 步演示（含完整 ReAct 循环和 SSE 流式输出）。
+脚本会自动构建、启动 4 个服务 + Mock 大模型，并跑完 9 步演示（含完整 Function Calling 循环和 SSE 流式输出）。
 
 ### 方式二：接入真实大模型
 
@@ -217,9 +217,8 @@ curl "...?token=demo-token-123"
 
 | 接口 | 方法 | 说明 |
 |---|---|---|
-| `/api/agent/diagnose` | POST | **核心接口**：自然语言提问 → 诊断报告 + 完整推理轨迹；`?engine=react\|fc` 切换引擎（默认 react） |
-| `/api/agent/diagnose/stream` | POST | 同上，**SSE 流式返回**（边推理边推送），同样支持 `?engine=` |
-| `/api/agent/engines` | GET | 列出已注册的诊断引擎：`["fc","react"]` |
+| `/api/agent/diagnose` | POST | **核心接口**：自然语言提问 → 诊断报告 + 完整推理轨迹（原生 Function Calling） |
+| `/api/agent/diagnose/stream` | POST | 同上，**SSE 流式返回**（边推理边推送） |
 | `/api/agent/tools` | GET | 查看智能体已注册的工具（工具注册表可视化） |
 | `/api/agent/tools/{name}/invoke` | POST | **单独执行工具**（不调用大模型，用于验证 Feign 链路） |
 | `/api/logs/search` | POST | 日志检索（服务名 / 级别 / 关键字 / 时间窗口） |
@@ -236,7 +235,7 @@ curl "...?token=demo-token-123"
 **调用示例**
 
 ```bash
-# 1. 完整的 ReAct 诊断
+# 1. 完整的 Function Calling 诊断
 curl -X POST http://127.0.0.1:8080/api/agent/diagnose \
   -H "Authorization: Bearer demo-token-123" \
   -H "Content-Type: application/json" \
@@ -253,13 +252,7 @@ curl -N -X POST "http://127.0.0.1:8080/api/agent/diagnose/stream?token=demo-toke
   -H "Content-Type: application/json" \
   -d '{"conversationId":"demo-002","question":"短链接服务为什么大量 500？"}'
 
-# 4. 原生 Function Calling 引擎（与 ReAct 并列：同一套工具，不同协议）
-curl -X POST "http://127.0.0.1:8080/api/agent/diagnose?engine=fc" \
-  -H "Authorization: Bearer demo-token-123" \
-  -H "Content-Type: application/json" \
-  -d '{"conversationId":"demo-003","question":"帮我查短链接服务最近5分钟报错，定位根因"}'
-
-# 5. 知识库三模式检索
+# 4. 知识库三模式检索
 curl -X POST "http://127.0.0.1:8080/api/rag/search" \
   -H "Authorization: Bearer demo-token-123" \
   -H "Content-Type: application/json" \
@@ -275,7 +268,7 @@ event: token      data: 我先查一下最近...          ← 模型原始输出
 event: step       data: {"step":1,"thought":"...","action":"search_logs","observation":"...","llmMs":3210,"toolMs":12,"toolSuccess":true}
 event: tool_start data: {"round":1,"tool":"search_logs","input":"{...}"}
 event: tool_end   data: {"round":1,"tool":"search_logs","costMs":12,"success":true}
-event: done       data: {"engine":"react","status":"FINISHED","answer":"## 一、故障现象...","usage":{...},"toolInvocations":[...],"trace":[...]}
+event: done       data: {"engine":"fc","status":"FINISHED","answer":"## 一、故障现象...","usage":{...},"toolInvocations":[...],"trace":[...]}
 event: error      data: {"message":"诊断执行失败：..."}
 ```
 
@@ -285,7 +278,7 @@ event: error      data: {"message":"诊断执行失败：..."}
 {
   "conversationId": "demo-001",
   "question": "帮我查短链接服务最近5分钟报错，定位根因",
-  "engine": "react",
+  "engine": "fc",
   "status": "FINISHED",
   "answer": "## 一、故障现象 ... ## 四、处理建议",
   "steps": 4,
@@ -313,15 +306,15 @@ event: error      data: {"message":"诊断执行失败：..."}
 
 **时间统计与结构化结果**
 
-- 每个 `ReActStep` 带 `llmMs`（本轮大模型耗时）、`toolMs`（工具执行耗时）、`toolSuccess`；工具调用汇总在 `toolInvocations`；
+- 每个 `AgentStep` 带 `llmMs`（本轮大模型耗时）、`toolMs`（工具执行耗时）、`toolSuccess`；工具调用汇总在 `toolInvocations`；
 - `usage` 汇总整个请求的 prompt/completion/total tokens（流式时按每次 LLM 调用的最后一个非空 usage chunk 累计）；
-- `engine` 标明本次由 `react` 还是 `fc` 引擎执行；
+- `engine` 固定为 `"fc"`（保留字段兼容旧客户端与报告）；
 - SSE 额外推送 `round` / `tool_start` / `tool_end` 事件，`done` 事件内含完整结构化结果；
 - `eval/run-eval.ps1` 会自动统计平均 Token、平均 LLM 耗时、平均工具耗时（FC 并行工具按 step 去重 LLM 耗时）。
 
 ## 演示页、OpenAPI 与健康检查
 
-- **零构建演示页**：agent-core 直接托管静态页面，启动后访问 `http://127.0.0.1:8081/`——输入问题、切换 `react / fc` 引擎，实时看到 token 流式输出、`round / tool_start / tool_end / step` 时间线和最终统计（状态 / 轮次 / 总耗时 / Token / TraceId）。页面直连 agent-core（8081），不走网关，方便本地演示。
+- **零构建演示页**：agent-core 直接托管静态页面，启动后访问 `http://127.0.0.1:8081/`——输入问题，实时看到 token 流式输出、`round / tool_start / tool_end / step` 时间线和最终统计（状态 / 轮次 / 总耗时 / Token / TraceId）。页面直连 agent-core（8081），不走网关，方便本地演示。
 - **OpenAPI / Swagger UI**：agent-core / log-service / rag-service 均引入 `springdoc-openapi-starter-webmvc-ui`（2.8.13），分别访问 `http://127.0.0.1:8081/swagger-ui.html`、`8082`、`8083`；OpenAPI JSON 在 `/v3/api-docs`。网关只代理 `/api/**`，所以 Swagger 直接走服务端口。
 - **Actuator 健康检查**：四个服务均暴露 `/actuator/health`（`health,info,metrics`），网关 `/actuator/health` 走白名单无需 token；`/actuator/metrics` 需要 token。
 - **分布式 traceId**：所有服务接受/生成请求头 `X-Trace-Id`，写入 MDC 并出现在日志 `%X{traceId:-}` 以及 `DiagnoseResponse.traceId` / SSE `start` 事件；Feign 调用通过 `FeignTraceConfig` 透传给下游。
@@ -345,9 +338,7 @@ agent_cloud/
 │   └── src/test/.../GatewayFiltersTest 鉴权 + 限流单元测试
 ├── agent-core/                 8081  智能体核心
 │   └── src/main/java/.../core/
-│       ├── agent/ReActAgent.java       ★ ReAct 主循环（项目最核心的类）
-│       ├── agent/FcAgent.java          原生 Function Calling 引擎（与 ReAct 并列）
-│       ├── agent/DiagnosisEngine.java  诊断引擎接口（react / fc 的统一面）
+│       ├── agent/FcAgent.java          ★ Function Calling 主循环（项目最核心的类）
 │       ├── agent/ToolRegistry.java     工具注册表
 │       ├── agent/OpsTool.java          工具抽象接口（扩展点）
 │       ├── agent/OpsToolCallback.java  工具适配为 Spring AI ToolCallback
@@ -357,7 +348,7 @@ agent_cloud/
 │       ├── memory/ConversationMemory   对话记忆
 │       └── controller/AgentController  4 个对外接口（含 SSE）
 │   ├── src/main/resources/static/index.html   零构建 SSE 演示页
-│   └── src/test/java/.../      单元测试（ToolRegistry / ReActAgent / ConversationMemory）
+│   └── src/test/java/.../      单元测试（ToolRegistry / FcAgent / ConversationMemory）
 ├── log-service/                8082  日志检索（mock / file 两种来源）
 │   └── src/test/java/.../      FileLogRepositoryTest
 ├── rag-service/                8083  知识库检索（keyword / vector / hybrid 三模式 + Markdown 导入）
@@ -392,7 +383,7 @@ agent_cloud/
 
 | 指标 | 实测值 |
 |---|---|
-| ReAct 推理轮次 | 4 轮（ERROR 日志 → WARN 日志 → 知识库 → 报告） |
+| Function Calling 推理轮次 | 4 轮（ERROR 日志 → WARN 日志 → 知识库 → 报告） |
 | 端到端耗时 | 17.0 秒（其中生成 3474 字报告约 13 秒） |
 | 报告篇幅 | 3474 字，含 7 行证据链表格 + 具体日志时间戳 + 知识库文档引用 |
 | 工具调用次数 | 3 次（全部走 Feign 远程调用） |
@@ -401,11 +392,11 @@ agent_cloud/
 | 限流（桶容量 10、每秒补 5） | 连续 14 个请求 → 放行 10、429 拒绝 4；间隔 3 秒后恢复放行 10 |
 | 四个服务启动耗时 | 每个 3~4 秒 |
 | FC 引擎（同步，真实 DeepSeek） | 6 轮 / 13 次工具调用（原生并行）/ 33.4s / 报告 8117 字 |
-| ReAct 引擎（同步，同一问题） | 6 轮 / 6 次工具调用 / 16.3s / 报告 4664 字 |
+| ReAct 引擎（同步，同一问题，历史双引擎对照） | 6 轮 / 6 次工具调用 / 16.3s / 报告 4664 字 |
 | 检索三模式（20 题 · B 档用户原句） | keyword hit@1 93.8% / 9.1ms；vector 93.8% / 132.2ms；hybrid 93.8% / 144.4ms（A 档均 100%） |
 | 工具超时 / 不可用边界 | 超时 15.06s / 连接拒绝 0.02s，均 HTTP 200 + 错误 Observation；日志服务挂掉时真实诊断 5 轮 23.4s 仍 `FINISHED`，报告如实说明「日志不可用」 |
 | 负样本拒答（天气） | 1 轮 / 2.4s / 0 次工具调用，明确说明无法获取实时气象数据 |
-| max-steps=1 强制收敛 | ReAct 2 轮 12.4s 3753 字；FC 2 轮 12.1s 4398 字，均 `MAX_STEPS_REACHED`（详见 `eval/boundary-test.md`） |
+| max-steps=1 强制收敛 | FC 2 轮 12.1s 4398 字，`MAX_STEPS_REACHED`；历史 ReAct 2 轮 12.4s 3753 字（详见 `eval/boundary-test.md`） |
 
 ---
 
@@ -417,10 +408,10 @@ agent_cloud/
 mvn -B test
 ```
 
-共 23 个单元测试：agent-core 12（ToolRegistry 5 / ReActAgent 4 / ConversationMemory 3）、gateway 5、log-service 3、rag-service 3。
+共 22 个单元测试：agent-core 11（ToolRegistry 5 / FcAgent 3 / ConversationMemory 3）、gateway 5、log-service 3、rag-service 3。
 覆盖点：
 
-- `ReActAgentTest`：假 ChatModel 驱动完整 ReAct 循环（工具调用 → 最终结论、max-steps=1 强制收敛、非法 JSON 降级、未知工具错误 Observation）；
+- `FcAgentTest`：脚本化假 ChatModel 驱动完整 Function Calling 循环（工具调用 → 最终结论、max-steps=1 强制收敛、未知工具错误 Observation）；
 - `ToolRegistryTest`：注册 / 执行 / 耗时 / 异常转 Observation / 重复工具名 fail-fast / 适配为 ToolCallback；
 - `GatewayFiltersTest`：401、Bearer、`?token=`、OPTIONS 与白名单、令牌桶 burst 后 429 + Retry-After；
 - `FileLogRepositoryTest`：主行 + 续行堆栈 + traceId 解析、关键词大小写无关、服务过滤、文件缺失；
@@ -437,14 +428,14 @@ mvn -B test
 - [~] **可观测性**：已有每步 LLM/工具耗时（`trace.llmMs/toolMs/toolSuccess`）、token 用量（`usage`，eval 汇总 `avgTokens/avgLlmMs/avgToolMs`）、工具调用明细（`toolInvocations`）、分布式 traceId（网关 `X-Trace-Id` → 下游 MDC → Feign 透传，日志 pattern 带 `%X{traceId:-}`，`DiagnoseResponse.traceId`）与 Actuator 健康检查（四服务 `/actuator/health`，网关白名单放行）；还没有 Micrometer 指标、SkyWalking APM、SSE 心跳 → 下一步 Micrometer Tracing / SkyWalking
 - [ ] **没有熔断/重试退避**：Feign 工具异常已实测会转成错误 Observation 回灌（超时 15.06s / 连接拒绝 0.02s，日志挂掉时 5 轮 23.4s 仍 FINISHED），但缺 Resilience4j/Sentinel 熔断与退避，模型会重复调用消耗轮次 → 见 `eval/boundary-test.md`
 - [ ] **关键词召回用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈（已加向量 + 混合检索，仍缺 Rerank / ES）
-- [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟/平均 Token/平均 LLM 耗时/平均工具耗时），支持三模式 + react/fc 双引擎对照 + 失败边界实验（`eval/boundary-test.md`）→ 待补：真实 ELK 数据
+- [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟/平均 Token/平均 LLM 耗时/平均工具耗时），支持三模式 + 历史双引擎对照数据 + 失败边界实验（`eval/boundary-test.md`）；当前代码仅保留 Function Calling → 待补：真实 ELK 数据
 - [ ] **没有契约测试** → 服务间靠 JSON 字段约定，已提供 OpenAPI 文档（springdoc），生产应上 Spring Cloud Contract 或 OpenAPI 生成代码
 
 ---
 
 ## 踩坑记录（真实，附报错原文）
 
-完整版（9 条）见本地 `docs/面试追问手册.md` 第六章，这里列 3 条最有代表性的：
+完整版（14 条）见本地 `docs/面试追问手册.md` 第七章，这里列 3 条最有代表性的：
 
 **1. jar 打出来了但 `java -jar` 报"没有主清单属性"**
 只 `import spring-boot-dependencies` BOM 而不继承 `spring-boot-starter-parent` 时，
@@ -457,7 +448,7 @@ mvn -B test
 
 **3. 推理模型的 `reasoning_content` 吃掉 `max-tokens` 预算**
 `deepseek-flash` 是推理模型，会先输出思考过程，而**推理 token 同样占用 `max-tokens`**。
-用 `max_tokens: 1` 探测时 `content` 是空字符串。ReAct 要求输出严格 JSON，
+用 `max_tokens: 1` 探测时 `content` 是空字符串。模型输出（工具调用参数/报告文本），
 预算不够就会被截断 → 解析失败。**所以 `max-tokens` 必须给足（本项目 4096）。**
 
 ---

@@ -107,7 +107,7 @@ public class LogQueryService {
      * 生成给智能体的引导语。
      *
      * <p>这是本服务"为 Agent 而设计"的地方：工具返回空结果时，
-     * 如果不给方向，ReAct 循环里的模型很可能用同样的参数再问一遍（死循环浪费 token）。
+     * 如果不给方向，Agent 循环里的模型很可能用同样的参数再问一遍（死循环浪费 token）。
      * 所以直接把下一步建议写进返回值里 —— 相当于人和人协作时，对方说"没查到"后面会补一句"你要不要试试别的条件"。
      */
     private String buildTip(LogQueryRequest req, List<LogEntry> logs) {

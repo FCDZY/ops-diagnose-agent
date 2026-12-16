@@ -39,6 +39,10 @@ management:
       show-details: always
 
 logging:
+  # 统一用 UTF-8 输出日志：Windows 默认 GBK，与 IDEA 控制台解码不一致会导致中文乱码
+  charset:
+    console: UTF-8
+    file: UTF-8
   level:
     # 打开自己的包，能看到每次检索的入参和结果摘要，联调非常方便
     com.aicoding.opsagent.log: DEBUG

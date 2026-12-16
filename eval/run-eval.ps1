@@ -36,16 +36,11 @@
     rag 档的检索模式：keyword（默认）| vector | hybrid。
     三种模式跑同一套题，用来做"关键词 vs 向量 vs 混合"的对照实验。
 
-.PARAMETER Engine
-    e2e 档的诊断引擎：react（默认）| fc。
-    用来做"文本 ReAct vs 原生 Function Calling"的对照实验。
-
 .EXAMPLE
     .\run-eval.ps1 -Mode rag
     .\run-eval.ps1 -Mode rag -SearchMode vector
     .\run-eval.ps1 -Mode rag -SearchMode hybrid
     .\run-eval.ps1 -Mode e2e
-    .\run-eval.ps1 -Mode e2e -Engine fc
     .\run-eval.ps1 -Mode e2e -CaseId Q15
 #>
 [CmdletBinding()]
@@ -59,9 +54,7 @@ param(
     [int]$DelayMs = 800,
     [string]$OutDir = '',
     [ValidateSet('keyword', 'vector', 'hybrid')]
-    [string]$SearchMode = 'keyword',
-    [ValidateSet('react', 'fc')]
-    [string]$Engine = 'react'
+    [string]$SearchMode = 'keyword'
 )
 
 # 参数默认值里的 $PSScriptRoot 在 powershell -File 调用时是空的，所以在正文里再兜一次
@@ -242,7 +235,7 @@ function Invoke-RagEval {
 function Invoke-E2eEval {
     param($Cases)
 
-    Write-Host "`n[e2e] 端到端评测（engine=$Engine），共 $($Cases.Count) 题 → $AgentUrl" -ForegroundColor Cyan
+    Write-Host "`n[e2e] 端到端评测，共 $($Cases.Count) 题 → $AgentUrl" -ForegroundColor Cyan
     $headers = @{ Authorization = "Bearer $Token" }
 
     $rows = @()
@@ -250,7 +243,7 @@ function Invoke-E2eEval {
         $body = @{ conversationId = "eval-$($c.id)"; question = $c.question } | ConvertTo-Json -Compress
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
-            $resp = Invoke-Json -Uri "$AgentUrl/api/agent/diagnose?engine=$Engine" -Json $body -Headers $headers
+            $resp = Invoke-Json -Uri "$AgentUrl/api/agent/diagnose" -Json $body -Headers $headers
         }
         catch {
             throw "调用 agent-core 失败（$AgentUrl）：$($_.Exception.Message)`n检查：Nacos 起了吗？四个服务都起来了吗？DEEPSEEK_API_KEY 配了吗？"
@@ -259,8 +252,7 @@ function Invoke-E2eEval {
 
         # 实际被调用的工具（去重，保持顺序）
         $used = @()
-        # 工具"调用次数"（不去重）：FC 一轮可能并发调多个工具，ReAct 一轮一个动作。
-        # 这两个计数口径必须分开看，否则两个引擎的"平均轮数"不可比。
+        # 工具"调用次数"（不去重）：FC 一轮可能并发调多个工具，按 trace 里非空 action 计数。
         $toolCalls = 0
         foreach ($s in @($resp.trace)) {
             if ($null -eq $s) { continue }
@@ -344,7 +336,6 @@ $abstained = $answer -match '(未收录|没有收录|知识库(中|里)?(没有|
 
     return [pscustomobject]@{
         kind        = 'e2e'
-        engine      = $Engine
         total       = $rows.Count
         recall      = $recall
         precision   = $precise
@@ -370,7 +361,7 @@ function Write-Report {
     param($Rags, $E2e)
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $tag = if ($Mode -eq 'rag') { "rag-$SearchMode" } elseif ($Mode -eq 'e2e') { "e2e-$Engine" } else { 'all' }
+    $tag = if ($Mode -eq 'rag') { "rag-$SearchMode" } elseif ($Mode -eq 'e2e') { 'e2e' } else { 'all' }
     $md = Join-Path $OutDir "baseline-$stamp-$tag.md"
     $js = Join-Path $OutDir "baseline-$stamp-$tag.json"
     $L = New-Object System.Collections.Generic.List[string]
@@ -427,7 +418,7 @@ function Write-Report {
     if ($E2e) {
         if ($Rags) { $L.Add('## 二、端到端（e2e 档）') } else { $L.Add('## 一、端到端（e2e 档）') }
         $L.Add('')
-        $L.Add("> 诊断引擎：**$($E2e.engine)**（文本 ReAct / 原生 Function Calling 对照用同一套题）")
+        $L.Add("> 诊断引擎：**Function Calling**（原生 tool_calls 协议）")
         $L.Add('')
         $L.Add('| 指标 | 值 | 合格线 | 结论 |')
         $L.Add('|------|-----|--------|------|')
@@ -467,7 +458,6 @@ function Write-Report {
     $payload = [pscustomobject]@{
         generatedAt = (Get-Date -Format 'o')
         mode        = $Mode
-        engine      = if ($Mode -in @('e2e', 'all')) { $Engine } else { $null }
         searchMode  = if ($Mode -in @('rag', 'all')) { $SearchMode } else { $null }
         rag         = $Rags
         e2e         = $E2e

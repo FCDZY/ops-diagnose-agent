@@ -47,7 +47,7 @@
 <body>
 <header>
     <h1>运维诊断 Agent</h1>
-    <span>Spring Cloud Alibaba + Spring AI · 双引擎（ReAct / Function Calling）· 零构建演示页</span>
+    <span>Spring Cloud Alibaba + Spring AI · Function Calling · 零构建演示页</span>
 </header>
 
 <main>
@@ -57,11 +57,6 @@
         <div class="row">
             <label>会话 ID</label>
             <input id="conversationId" type="text" value="web-demo" size="14">
-            <label>引擎</label>
-            <select id="engine">
-                <option value="react">react（手写 ReAct）</option>
-                <option value="fc">fc（原生 Function Calling）</option>
-            </select>
         </div>
         <div class="row">
             <button id="runBtn" onclick="runDiagnose()">开始诊断（流式）</button>
@@ -70,7 +65,7 @@
             <span id="statusPill" class="status">待命</span>
         </div>
         <p style="color:var(--muted);font-size:12px">
-            请求：<code>POST /api/agent/diagnose/stream?engine=…</code>，页面由 agent-core 静态资源直接提供，
+            请求：<code>POST /api/agent/diagnose/stream</code>，页面由 agent-core 静态资源直接提供，
             走 SSE 流式接收 token / round / tool_start / tool_end / step / done 事件。
         </p>
 
@@ -131,7 +126,6 @@
     async function runDiagnose() {
         const question = $('question').value.trim();
         if (!question) { alert('请输入问题'); return; }
-        const engine = $('engine').value;
         const conversationId = $('conversationId').value.trim();
 
         resetAll();
@@ -141,7 +135,7 @@
         let tokenText = '';
 
         try {
-            const resp = await fetch('/api/agent/diagnose/stream?engine=' + encodeURIComponent(engine), {
+            const resp = await fetch('/api/agent/diagnose/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ conversationId, question })
@@ -210,7 +204,7 @@
                     const obj = JSON.parse(data);
                     addEvent('[step ' + obj.step + '] action=' + (obj.action || '-')
                         + ' | llmMs=' + obj.llmMs + ' toolMs=' + obj.toolMs
-                        + ' | thought=' + shorten(obj.thought, 80), '');
+                        + ' | ok=' + obj.toolSuccess, '');
                 } catch (e) { addEvent('[step] ' + data, ''); }
             } else if (eventName === 'done') {
                 try {

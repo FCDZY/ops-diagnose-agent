@@ -31,7 +31,7 @@ import java.util.concurrent.ThreadLocalRandom;
  * 这样不管你查"最近 5 分钟"还是"最近 3 小时"，都能拿到合理的数据，
  * 不像固定数据集那样查两次就穿帮。
  *
- * <p><b>内置的故障剧本</b>（演示 ReAct 诊断用的，故意埋了一条因果链）：
+ * <p><b>内置的故障剧本</b>（演示 Agent 诊断用的，故意埋了一条因果链）：
  * <pre>
  *   Redis 命令超时(WARN)  →  数据库连接池被拖满 waiting 上升(WARN)
  *                        →  获取连接超时(SQLTransientConnectionException, ERROR)

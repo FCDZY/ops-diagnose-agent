@@ -2,13 +2,14 @@
  * Mock 大模型（OpenAI 兼容的 /v1/chat/completions）—— 离线演示用，不参与项目构建
  *
  * 为什么需要它？
- *   1. 没有有效的大模型 API Key 时，仍然能完整演示 ReAct 循环、工具调用、SSE 流式输出；
+ *   1. 没有有效的大模型 API Key 时，仍然能完整演示 Function Calling 循环、工具调用、SSE 流式输出；
  *   2. 面试前反复排练演示流程时，不用烧 token；
  *   3. 排查问题时可以把变量隔离掉：如果 Mock 下流程正常、真实模型下不正常，
  *      那问题一定在"模型输出格式/网络/鉴权"，而不在 Agent 自己的代码里。
  *
- * 它扮演一个"会做 ReAct 的模型"：根据收到的消息里已经有几条 Observation 决定下一步，
+ * 它扮演一个"会做 Function Calling 的模型"：根据收到的消息里已经有几条工具结果决定下一步，
  * 走完「查 ERROR 日志 → 查 WARN 找上游线索 → 查知识库 → 出报告」四轮。
+ * 请求里带 tools 时按 OpenAI 原生 tool_calls 协议返回；不带 tools 时兼容旧的 ReAct 文本 JSON 协议。
  *
  * 启动：node mock-llm.js        （监听 127.0.0.1:18080）
  */
@@ -50,12 +51,8 @@ const FINAL_REPORT = `## 一、故障现象
 3. 数据库侧：核对慢查询日志，给相关 SQL 补索引；
 4. 容量估算：所需连接数 ≈ QPS × 单次平均耗时(秒) × 1.3。`;
 
-/** 依据"已收到几条 Observation"决定这一轮的动作，模拟真实模型的推理节奏 */
-function decide(messages) {
-  const observations = messages.filter(
-    (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('Observation（工具')
-  ).length;
-
+/** 依据"已收到几条工具结果"决定这一轮的动作，模拟真实模型的推理节奏 */
+function decideByCount(observations) {
   if (observations === 0) {
     return {
       thought: '用户反馈短链接服务最近报错，我先查 ERROR 级别日志确认故障现象。',
@@ -88,6 +85,12 @@ const countObservations = (messages) =>
     (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('Observation（工具')
   ).length;
 
+/** Function Calling 模式下，工具结果在 role=tool 的消息里 */
+const countToolResults = (messages) => messages.filter((m) => m.role === 'tool').length;
+
+const decide = (messages) => decideByCount(countObservations(messages));
+const decideFc = (messages) => decideByCount(countToolResults(messages));
+
 const server = http.createServer((req, res) => {
   if (!req.url.startsWith('/v1/chat/completions')) {
     res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -105,15 +108,82 @@ const server = http.createServer((req, res) => {
       /* 忽略：走默认逻辑 */
     }
     const messages = payload.messages || [];
-    const decision = decide(messages);
-    const content = decision.finalAnswer
-      ? JSON.stringify({ thought: decision.thought, finalAnswer: decision.finalAnswer })
-      : JSON.stringify({ thought: decision.thought, action: decision.action, actionInput: decision.actionInput });
+    const isFc = Array.isArray(payload.tools) && payload.tools.length > 0;
+    const decision = isFc ? decideFc(messages) : decide(messages);
+    const toolCallId = 'call_mock_' + Date.now();
 
     console.log(
-      `[mock-llm] messages=${messages.length}, 已有Observation=${countObservations(messages)}, ` +
+      `[mock-llm] mode=${isFc ? 'fc' : 'react-text'}, messages=${messages.length}, ` +
+        `工具结果=${isFc ? countToolResults(messages) : countObservations(messages)}, ` +
         `stream=${!!payload.stream} -> ${decision.finalAnswer ? 'finalAnswer' : 'action=' + decision.action}`
     );
+
+    // ---------- Function Calling：返回原生 tool_calls ----------
+    if (isFc && !decision.finalAnswer) {
+      const fnName = decision.action;
+      const fnArgs = JSON.stringify(decision.actionInput || {});
+      if (payload.stream) {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        const base = { id: 'chatcmpl-mock', object: 'chat.completion.chunk', created: 1700000000, model: 'mock-model' };
+        const send = (delta, finish, extra) =>
+          res.write(
+            `data: ${JSON.stringify({
+              ...base,
+              choices: [{ index: 0, delta, finish_reason: finish || null }],
+              ...(extra || {}),
+            })}\n\n`
+          );
+        send({
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ index: 0, id: toolCallId, type: 'function', function: { name: fnName, arguments: '' } }],
+        });
+        const argChunks = fnArgs.match(/[\s\S]{1,32}/g) || [];
+        let i = 0;
+        const timer = setInterval(() => {
+          if (i >= argChunks.length) {
+            clearInterval(timer);
+            send({}, 'tool_calls', { usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } });
+            res.write('data: [DONE]\n\n');
+            res.end();
+            return;
+          }
+          send({ tool_calls: [{ index: 0, function: { arguments: argChunks[i++] } }] });
+        }, 10);
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-mock',
+            object: 'chat.completion',
+            created: 1700000000,
+            model: 'mock-model',
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{ id: toolCallId, type: 'function', function: { name: fnName, arguments: fnArgs } }],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+          })
+        );
+      }
+      return;
+    }
+
+    // ---------- 最终报告 / 旧 ReAct 文本协议：返回 content ----------
+    const content = decision.finalAnswer
+      ? (isFc ? decision.finalAnswer : JSON.stringify({ thought: decision.thought, finalAnswer: decision.finalAnswer }))
+      : JSON.stringify({ thought: decision.thought, action: decision.action, actionInput: decision.actionInput });
 
     if (payload.stream) {
       // 流式：按 OpenAI 的 SSE 分片格式逐块吐，每块 16 字符、间隔 25ms，制造可见的打字机效果
@@ -123,9 +193,13 @@ const server = http.createServer((req, res) => {
         Connection: 'keep-alive',
       });
       const base = { id: 'chatcmpl-mock', object: 'chat.completion.chunk', created: 1700000000, model: 'mock-model' };
-      const send = (delta, finish) =>
+      const send = (delta, finish, extra) =>
         res.write(
-          `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish || null }] })}\n\n`
+          `data: ${JSON.stringify({
+            ...base,
+            choices: [{ index: 0, delta, finish_reason: finish || null }],
+            ...(extra || {}),
+          })}\n\n`
         );
 
       send({ role: 'assistant', content: '' });
@@ -134,7 +208,7 @@ const server = http.createServer((req, res) => {
       const timer = setInterval(() => {
         if (i >= chunks.length) {
           clearInterval(timer);
-          send({}, 'stop');
+          send({}, 'stop', { usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } });
           res.write('data: [DONE]\n\n');
           res.end();
           return;

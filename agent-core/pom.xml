@@ -4,7 +4,7 @@
 
   这个服务是整个项目的主角，四件事：
     1. 接收自然语言运维提问；
-    2. 用 ReAct 循环驱动大模型：思考 -> 选工具 -> 拿观测结果 -> 再思考；
+    2. 用 Function Calling 循环驱动大模型：模型返回 tool_calls -> 执行工具 -> 回灌结果 -> 再思考；
     3. 工具通过 OpenFeign 远程调用 log-service / rag-service（服务发现由 Nacos 提供）；
     4. 循环结束后输出带证据链的诊断报告，并把这一轮的推理轨迹一起返回。
 
@@ -26,7 +26,7 @@
 
     <artifactId>agent-core</artifactId>
     <name>agent-core</name>
-    <description>智能体核心：ReAct 循环 + 工具注册 + Feign 远程调用 + 大模型诊断</description>
+    <description>智能体核心：Function Calling 循环 + 工具注册 + Feign 远程调用 + 大模型诊断</description>
 
     <dependencies>
         <dependency>

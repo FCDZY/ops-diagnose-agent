@@ -54,7 +54,7 @@ public class ConversationMemory {
     /** key = conversationId，value = 最近的若干轮问答（最新的在队首） */
     private final Map<String, Deque<Turn>> store = new ConcurrentHashMap<>();
 
-    public ConversationMemory(@Value("${ops-agent.react.memory-max-turns:5}") int maxTurns) {
+    public ConversationMemory(@Value("${ops-agent.agent.memory-max-turns:5}") int maxTurns) {
         this.maxTurns = maxTurns;
     }
 

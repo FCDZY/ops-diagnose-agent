@@ -29,7 +29,7 @@ spring:
         group: DEFAULT_GROUP
         metadata:
           version: v1
-          desc: ReAct 智能体核心（运维诊断）
+          desc: Function Calling 智能体核心（运维诊断）
 
     # ==================== OpenFeign 配置 ====================
     openfeign:
@@ -76,7 +76,7 @@ spring:
       base-url: https://api.deepseek.com
       chat:
         options:
-          # 显式写 deepseek-flash（快、便宜，适合多轮 ReAct）。
+          # 显式写 deepseek-flash（快、便宜，适合多轮工具调用）。
           # 注：deepseek-chat 目前是它的别名，也能用；但别名不在 /v1/models 列表里，
           # 属于隐式约定，演示项目建议写明确可查的模型名。想要更强推理可换 deepseek-v4-pro。
           model: deepseek-flash
@@ -84,7 +84,7 @@ spring:
           temperature: 0.2
           # 【重要】deepseek-flash / deepseek-v4-pro 是推理模型，会先产出 reasoning_content（思考过程），
           # 而推理 token 同样占用 max-tokens 预算。给太小（比如 2048）时，
-          # 推理一长，ReAct 要求的那段 JSON 就会被截断 → 解析失败 → 降级成"拿半截文本当结论"。
+          # 推理一长，工具调用参数/最终报告就可能被截断 → 解析失败 → 降级成"拿半截文本当结论"。
           # 所以给到 4096，保证"思考 + 结构化输出"都有空间。
           max-tokens: 4096
     # 本项目知识库用关键词检索，不需要 Embedding 模型，关掉避免启动时创建无用 Bean
@@ -93,8 +93,8 @@ spring:
 
 # ==================== 本项目自定义配置 ====================
 ops-agent:
-  react:
-    # ReAct 最大轮次。给 6 轮：够"先看 ERROR -> 再看 WARN 找线索 -> 查知识库 -> 出报告"，
+  agent:
+    # Agent 最大轮次。给 6 轮：够"先看 ERROR -> 再看 WARN 找线索 -> 查知识库 -> 出报告"，
     # 又能在模型钻牛角尖时及时止损（每一轮都是一次真金白银的大模型调用）
     max-steps: 6
     # 对话记忆保留最近几轮问答
@@ -117,6 +117,10 @@ management:
       show-details: always
 
 logging:
+  # 统一用 UTF-8 输出日志：Windows 默认 GBK，与 IDEA 控制台解码不一致会导致中文乱码
+  charset:
+    console: UTF-8
+    file: UTF-8
   level:
     com.aicoding.opsagent.core: DEBUG
     # 打印 Feign 的完整请求/响应，确认"工具到底调没调通"时非常有用

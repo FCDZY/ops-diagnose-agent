@@ -1,11 +1,11 @@
 package com.aicoding.opsagent.core.controller;
 
 import com.aicoding.opsagent.core.agent.AgentEventSink;
-import com.aicoding.opsagent.core.agent.DiagnosisEngine;
+import com.aicoding.opsagent.core.agent.FcAgent;
 import com.aicoding.opsagent.core.agent.ToolRegistry;
 import com.aicoding.opsagent.core.dto.DiagnoseRequest;
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
-import com.aicoding.opsagent.core.dto.ReActStep;
+import com.aicoding.opsagent.core.dto.AgentStep;
 import com.aicoding.opsagent.core.dto.TokenUsage;
 import com.aicoding.opsagent.core.dto.ToolInfo;
 import com.aicoding.opsagent.core.dto.ToolInvocation;
@@ -20,7 +20,6 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
@@ -28,15 +27,13 @@ import reactor.core.scheduler.Schedulers;
 
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 /**
  * 智能体对外接口。
  *
  * <pre>
- * POST /api/agent/diagnose                    自然语言提问 -> 诊断 -> 报告 + 推理轨迹（同步，?engine=react|fc）
+ * POST /api/agent/diagnose                    自然语言提问 -> 诊断 -> 报告 + 推理轨迹（同步）
  * POST /api/agent/diagnose/stream             同上，但以 SSE 流式返回（网关已配好透传）
- * GET  /api/agent/engines                     查看可用的诊断引擎（react=手写 ReAct，fc=原生 Function Calling）
  * GET  /api/agent/tools                       查看当前注册了哪些工具
  * POST /api/agent/tools/{name}/invoke         脱离大模型单独执行某个工具（联调神器）
  * </pre>
@@ -47,14 +44,15 @@ public class AgentController {
 
     private static final Logger log = LoggerFactory.getLogger(AgentController.class);
 
-    /** 所有诊断引擎按 name() 建索引（Spring 注入 List<DiagnosisEngine>，React/Fc 各一个） */
-    private final Map<String, DiagnosisEngine> engines;
+    /** 诊断引擎固定为原生 Function Calling，响应元数据里的 engine 字段也固定为它 */
+    private static final String ENGINE = "fc";
+
+    private final FcAgent fcAgent;
     private final ToolRegistry toolRegistry;
     private final ObjectMapper objectMapper;
 
-    public AgentController(List<DiagnosisEngine> engineList, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
-        this.engines = engineList.stream()
-                .collect(Collectors.toMap(DiagnosisEngine::name, engine -> engine));
+    public AgentController(FcAgent fcAgent, ToolRegistry toolRegistry, ObjectMapper objectMapper) {
+        this.fcAgent = fcAgent;
         this.toolRegistry = toolRegistry;
         this.objectMapper = objectMapper;
     }
@@ -70,34 +68,27 @@ public class AgentController {
      * </pre>
      */
     @PostMapping("/diagnose")
-    public DiagnoseResponse diagnose(@RequestBody DiagnoseRequest request,
-                                     @RequestParam(value = "engine", defaultValue = "react") String engineName) {
+    public DiagnoseResponse diagnose(@RequestBody DiagnoseRequest request) {
         if (request == null || request.question() == null || request.question().isBlank()) {
             // 即使参数不合法，也返回结构完整的 DiagnoseResponse，
             // 调用方（以及以后接的前端）只处理一种响应结构，不用再区分错误格式
             return new DiagnoseResponse(request == null ? null : request.conversationId(),
-                    null, engineName, "ERROR", "question 不能为空，请传入自然语言运维提问。",
-                    0, 0L, TokenUsage.ZERO, List.of(), List.of(), MDC.get("traceId"));
-        }
-        DiagnosisEngine engine = engines.get(engineName);
-        if (engine == null) {
-            return new DiagnoseResponse(request.conversationId(), request.question(), engineName, "ERROR",
-                    "未知的 engine: " + engineName + "。可选值：" + engines.keySet(),
+                    null, ENGINE, "ERROR", "question 不能为空，请传入自然语言运维提问。",
                     0, 0L, TokenUsage.ZERO, List.of(), List.of(), MDC.get("traceId"));
         }
 
-        log.info("收到诊断请求: conversationId={}, engine={}, question={}",
-                request.conversationId(), engineName, request.question());
+        log.info("收到诊断请求: conversationId={}, question={}",
+                request.conversationId(), request.question());
         long begin = System.currentTimeMillis();
 
         try {
-            DiagnoseResponse response = engine.diagnose(request.conversationId(), request.question());
+            DiagnoseResponse response = fcAgent.diagnose(request.conversationId(), request.question());
             log.info("诊断完成: status={}, 轮次={}, 总耗时={}ms",
                     response.status(), response.steps(), response.elapsedMs());
             return response;
         } catch (Exception e) {
             log.error("诊断执行失败", e);
-            return new DiagnoseResponse(request.conversationId(), request.question(), engineName, "ERROR",
+            return new DiagnoseResponse(request.conversationId(), request.question(), ENGINE, "ERROR",
                     "诊断执行失败：" + e.getClass().getSimpleName() + " - " + e.getMessage()
                             + "\n\n常见原因：1) 没有配置 DEEPSEEK_API_KEY 环境变量；"
                             + "2) 网络无法访问 api.deepseek.com；3) 账户余额不足。",
@@ -107,7 +98,7 @@ public class AgentController {
     }
 
     /**
-     * 流式接口（SSE）：把 ReAct 的每一步和大模型的输出增量实时推给前端。
+     * 流式接口（SSE）：把 Function Calling 的每一步和大模型的输出增量实时推给前端。
      *
      * <h3>为什么用 SSE 而不是 WebSocket？</h3>
      * 这个场景是"客户端发一次请求，服务端持续单向推送"，正是 SSE 的主场：
@@ -117,12 +108,12 @@ public class AgentController {
      * <h3>事件格式（前端按 event 名分别处理）</h3>
      * <pre>
      * event: start   data: {"conversationId":"demo-001","tools":["search_knowledge","search_logs"]}
-     * event: token   data: {"thought":"我先查一下最近  （模型原始输出的增量片段，JSON 可能被切成两半）
+     * event: token   data: 大模型输出正文的增量片段（最终报告的文字，可能被切成多包）
      * event: round   data: {"round":1,"llmMs":3210}                        ← 本轮大模型调用耗时
      * event: tool_start data: {"round":1,"tool":"search_logs","input":"{...}"}
      * event: tool_end   data: {"round":1,"tool":"search_logs","costMs":12,"success":true}
      * event: step    data: {"step":1,"thought":"...","action":"search_logs","observation":"..."}   ← 完整的一步
-     * event: done    data: {"engine":"react","status":"FINISHED","usage":{...},
+     * event: done    data: {"engine":"fc","status":"FINISHED","usage":{...},
      *                        "toolInvocations":[...],"trace":[...]}                                  ← 最终结构化结果
      * event: error   data: {"message":"诊断执行失败：..."}
      * </pre>
@@ -131,7 +122,7 @@ public class AgentController {
      *
      * <h3>实现要点：两件事必须做对</h3>
      * <ol>
-     *   <li><b>阻塞循环必须放到独立线程</b>：ReAct 循环内部是 {@code chatModel.stream().toIterable()}
+     *   <li><b>阻塞循环必须放到独立线程</b>：Function Calling 循环内部是 {@code chatModel.stream().toIterable()}
      *       这样的阻塞调用，如果直接在 Netty 事件循环线程里跑，会把整个网关/服务的 IO 线程卡死。
      *       所以用 {@code Schedulers.boundedElastic()}（专门为阻塞任务准备的弹性线程池）来执行。</li>
      *   <li><b>客户端断开要能感知</b>：{@code FluxSink.isCancelled()} 会在浏览器关闭连接后变成 true，
@@ -139,22 +130,15 @@ public class AgentController {
      * </ol>
      */
     @PostMapping(value = "/diagnose/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<ServerSentEvent<String>> diagnoseStream(@RequestBody DiagnoseRequest request,
-                                                        @RequestParam(value = "engine", defaultValue = "react") String engineName) {
+    public Flux<ServerSentEvent<String>> diagnoseStream(@RequestBody DiagnoseRequest request) {
         String conversationId = request == null ? null : request.conversationId();
         String question = request == null ? null : request.question();
 
         if (question == null || question.isBlank()) {
             return Flux.just(event("error", "{\"message\":\"question 不能为空\"}"));
         }
-        DiagnosisEngine engine = engines.get(engineName);
-        if (engine == null) {
-            return Flux.just(event("error",
-                    toJson(Map.of("message", "未知的 engine: " + engineName + "。可选值：" + engines.keySet()))));
-        }
-
-        log.info("收到流式诊断请求: conversationId={}, engine={}, question={}",
-                conversationId, engineName, question);
+        log.info("收到流式诊断请求: conversationId={}, question={}",
+                conversationId, question);
 
         // 捕获当前（请求）线程里的 traceId：boundedElastic 是另一个线程，MDC 不会自动继承
         final String traceId = MDC.get("traceId");
@@ -164,7 +148,7 @@ public class AgentController {
                 MDC.put("traceId", traceId);   // 恢复给日志与 Feign 拦截器使用
             }
             try {
-                engine.diagnoseStream(conversationId, question, new SseEventSink(sink, traceId));
+                fcAgent.diagnoseStream(conversationId, question, new SseEventSink(sink, traceId));
                 if (!sink.isCancelled()) {
                     sink.complete();     // 正常结束，SSE 连接关闭
                 }
@@ -186,12 +170,6 @@ public class AgentController {
         return toolRegistry.all().stream()
                 .map(tool -> new ToolInfo(tool.name(), tool.description(), tool.inputExample()))
                 .toList();
-    }
-
-    /** 查看可用的诊断引擎：react=手写 ReAct（文本 JSON 协议），fc=原生 Function Calling（tools 协议） */
-    @GetMapping("/engines")
-    public List<String> engines() {
-        return engines.keySet().stream().sorted().toList();
     }
 
     /**
@@ -246,7 +224,7 @@ public class AgentController {
         }
 
         @Override
-        public void onStep(ReActStep step) {
+        public void onStep(AgentStep step) {
             emit("step", toJson(step));
         }
 

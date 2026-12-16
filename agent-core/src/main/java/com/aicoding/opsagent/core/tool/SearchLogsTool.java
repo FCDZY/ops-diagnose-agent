@@ -14,7 +14,7 @@ import java.util.List;
 /**
  * 工具一：检索日志（内部通过 OpenFeign 调 log-service）。
  *
- * <p>这是 ReAct 循环里"获取事实证据"的那只手。整个类只干三件事：
+ * <p>这是 Agent 循环里"获取事实证据"的那只手。整个类只干三件事：
  * <ol>
  *   <li>把大模型给的 JSON 参数变成 Feign 请求对象；</li>
  *   <li>发起远程调用（服务发现 + 负载均衡由 Feign/LoadBalancer/Nacos 负责）；</li>

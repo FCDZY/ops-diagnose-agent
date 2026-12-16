@@ -6,15 +6,11 @@ import org.springframework.ai.tool.definition.ToolDefinition;
 /**
  * 适配器：把项目的 {@link OpsTool} 翻译成 Spring AI 的 {@link ToolCallback}。
  *
- * <p>同一个工具定义因此可以同时服务两种协议（这是"一套工具、两种协议"的关键）：
- * <ul>
- *   <li><b>手写 ReAct</b>：把 name / description / inputExample 拼进文本提示词，
- *       模型输出 JSON 的 {@code action + actionInput}，由 {@link ToolRegistry#execute} 执行；</li>
- *   <li><b>原生 Function Calling</b>：把 name / description / inputSchema 作为 OpenAI
- *       tools 协议发给模型，模型返回结构化的 {@code tool_calls}，参数是 JSON 字符串。</li>
- * </ul>
+ * <p>Function Calling 引擎把 name / description / inputSchema 作为 OpenAI tools 协议发给模型，
+ * 模型返回结构化的 {@code tool_calls}，参数是 JSON 字符串。这样工具的实现与 Spring AI 的
+ * ToolCallback 解耦，同一份 {@link OpsTool} 定义还能用于 {@code /api/agent/tools} 自检和文档。
  *
- * <p>注意：本项目的手写循环里工具执行仍然统一走 {@link ToolRegistry#execute}
+ * <p>注意：本项目的循环里工具执行仍然统一走 {@link ToolRegistry#execute}
  * （它把异常也转成 Observation，保证循环不会被打断）；这个适配器主要提供
  * 原生 Function Calling 需要的"工具定义（含参数 JSON Schema）"。
  */

@@ -1,7 +1,7 @@
 # 评测基线（第 0 步）
 
 > 目的：在**改动任何架构之前**，先量出「现在的系统到底什么样」。
-> 没有这组数，后面把 ReAct 换成 Function Calling、引入向量检索，
+> 没有这组数，后面引入 Function Calling、向量检索，
 > 你只能说"感觉更好了"，说不出"好了多少"。
 
 ---
@@ -88,8 +88,7 @@ java -jar rag-service/target/rag-service-1.0.0.jar          # 有 MySQL 时直�
 # 2) 全链路（需要 Nacos + 四个服务 + DEEPSEEK_API_KEY）
 .\eval\run-eval.ps1 -Mode e2e
 
-# 2b) 双引擎对照：文本 ReAct vs 原生 Function Calling（默认 react）
-.\eval\run-eval.ps1 -Mode e2e -Engine fc
+# 2b) 说明：当前 main 只保留 Function Calling 引擎；双引擎对照是历史记录（见 §八）
 
 # 3) 两档都跑
 .\eval\run-eval.ps1 -Mode all
@@ -185,9 +184,9 @@ A 档 16 题全中；B 档只差 2 题（Q05、Q16）。也就是说，
 
 ---
 
-## 八、P1：双引擎对照（2026-12-15，20 题，真实 DeepSeek）
+## 八、P1：双引擎对照（2026-12-15 历史记录，20 题，真实 DeepSeek）
 
-> 命令：`.\eval\run-eval.ps1 -Mode e2e -Engine react|fc`
+> 命令（历史）：`.\eval\run-eval.ps1 -Mode e2e -Engine react|fc`（当前脚本已移除 `-Engine`，只剩 Function Calling）
 > 报告：`eval/baseline-20261215-163527-e2e-react.md`、`eval/baseline-20261215-162728-e2e-fc.md`
 > 汇总：`eval/e2e-compare.md`
 
@@ -205,8 +204,9 @@ A 档 16 题全中；B 档只差 2 题（Q05、Q16）。也就是说，
 **结论：**
 1. FC 工具召回更高（100% vs 94.1%），但**平均工具调用次数翻倍**（9.4 vs 4.45）；
 2. ReAct 的漏召回在 Q13（只查了日志没查知识库）——提示词的"日志优先"倾向；
-3. 两者延迟接近（P95 24.5s vs 22.1s）；默认 `-Engine react`，FC 并列对照。
-4. 面试讲法："同一套工具、同一套 20 题，两种协议跑对照，用数据决定默认引擎。"
+3. 两者延迟接近（P95 24.5s vs 22.1s）；当时默认 `-Engine react`，FC 并列对照。
+4. 后续决策（2026-12-16）：**精简为只保留 Function Calling**，历史数据作为演进记录保留。
+5. 面试讲法："同一套工具、同一套 20 题，两种协议跑过对照；后来为了减少维护成本保留 FC 并说明取舍。"
 
 ---
 
@@ -220,8 +220,10 @@ A 档 16 题全中；B 档只差 2 题（Q05、Q16）。也就是说，
 | 工具超时（read-timeout 15s） | HTTP 200 + 错误 Observation | 15.06s |
 | 工具不可用（连接被拒） | HTTP 200 + 错误 Observation | 0.02s |
 | 日志服务不可用 + 完整诊断 | `FINISHED`，报告如实说明「日志不可用」 | 5 轮 / 23.4s |
-| max-steps=1（ReAct） | 强制收敛，`MAX_STEPS_REACHED` | 2 轮 / 12.4s / 3753 字 |
+| max-steps=1（ReAct，历史） | 强制收敛，`MAX_STEPS_REACHED` | 2 轮 / 12.4s / 3753 字 |
 | max-steps=1（FC） | 强制收敛，一轮并行 2 个 tool_call | 2 轮 / 12.1s / 4398 字 |
+
+> 注：上表为 P1 双引擎时期数据；当前 main 仅保留 FC，配置项为 `ops-agent.agent.max-steps`。
 
 **一句话**：工具异常被 `ToolRegistry` 转成错误 Observation 回灌，循环不中断、HTTP 仍是 200；
 轮次上限走「强制收敛」而不是截断，用户仍能拿到完整报告；负样本 Q18–Q20 受 Mock 固定故障链影响未能拒答，是 Mock 数据的边界。

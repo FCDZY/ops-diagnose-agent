@@ -1,7 +1,7 @@
 package com.aicoding.opsagent.core.agent;
 
 import com.aicoding.opsagent.core.dto.DiagnoseResponse;
-import com.aicoding.opsagent.core.dto.ReActStep;
+import com.aicoding.opsagent.core.dto.AgentStep;
 import com.aicoding.opsagent.core.dto.TokenUsage;
 import com.aicoding.opsagent.core.dto.ToolInvocation;
 import com.aicoding.opsagent.core.memory.ConversationMemory;
@@ -29,29 +29,18 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * 原生 Function Calling 智能体 —— 与手写 ReAct 并列的第二种引擎。
+ * 原生 Function Calling 智能体（项目的诊断引擎实现）。
  *
- * <h3>一、它和 {@link ReActAgent} 的区别是什么？</h3>
- * <table border="1">
- *   <tr><th></th><th>手写 ReAct</th><th>原生 Function Calling</th></tr>
- *   <tr><td>工具协议</td><td>把工具清单写进提示词，模型输出 JSON 文本
- *       {@code {"thought":"...","action":"...","actionInput":{...}}}</td>
- *       <td>把工具定义（含 JSON Schema）作为 OpenAI 的 {@code tools} 参数发给模型，
- *       模型返回结构化的 {@code tool_calls}（id/name/arguments）</td></tr>
- *   <tr><td>解析</td><td>自己解析文本 JSON，要处理代码块围栏、格式跑偏等</td>
- *       <td>不用解析：tool_calls 是模型协议层的结构化字段</td></tr>
- *   <tr><td>循环</td><td>自己写 while + 拼 Observation 文本</td>
- *       <td>这里同样自己写 while（关闭 Spring AI 的内部自动执行），以便记录 trace</td></tr>
- *   <tr><td>一次轮次</td><td>一次只能调一个工具</td><td>一次可以并行调多个工具</td></tr>
- * </table>
+ * <h3>它是怎么工作的？</h3>
+ * 把工具定义（JSON Schema）作为 OpenAI 的 {@code tools} 参数发给模型，模型返回结构化的
+ * {@code tool_calls}（id/name/arguments）。我们手动执行这些工具调用，把结果作为
+ * {@code ToolResponseMessage} 回灌，直到模型不再发起工具调用、直接输出最终报告。
  *
- * <p>两者<b>共用同一份 {@link OpsTool} 工具定义</b>：ReAct 用 inputExample 拼提示词，
- * Function Calling 用 inputSchema 作为 tools 的 JSON Schema。
- * 参数名沿用 Spring AI 的默认约定：用 {@code internalToolExecutionEnabled=false}
- * 关掉框架的自动执行，手动执行 {@code tool_calls} 并把结果作为 {@code ToolResponseMessage} 回灌，
- * 这样每一轮调用了什么工具、拿到了什么结果，都能记录成 {@link ReActStep} 返回前端。
+ * <p>之所以关闭 Spring AI 的内部自动执行（{@code internalToolExecutionEnabled=false}），
+ * 是为了自己掌控循环：记录每轮大模型耗时、每次工具调用耗时与成败，并把每一步轨迹
+ * 记录成 {@link AgentStep} 返回前端。
  *
- * <h3>二、消息序列长什么样？</h3>
+ * <h3>消息序列长什么样？</h3>
  * <pre>
  *   System(角色 + 报告格式要求)
  *   User(历史记忆 + 当前问题)
@@ -65,10 +54,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * </pre>
  */
 @Component
-public class FcAgent implements DiagnosisEngine {
-
-    /** 引擎名：接口参数 ?engine=fc 时选中本引擎 */
-    public static final String NAME = "fc";
+public class FcAgent {
 
     private static final Logger log = LoggerFactory.getLogger(FcAgent.class);
 
@@ -86,22 +72,17 @@ public class FcAgent implements DiagnosisEngine {
     private final ToolRegistry toolRegistry;
     private final ConversationMemory conversationMemory;
 
-    /** 最大轮次，与 ReAct 共用同一配置项，保证对照实验时预算一致 */
+    /** 最大轮次（大模型调用轮数上限） */
     private final int maxSteps;
 
     public FcAgent(ChatModel chatModel,
                    ToolRegistry toolRegistry,
                    ConversationMemory conversationMemory,
-                   @Value("${ops-agent.react.max-steps:6}") int maxSteps) {
+                   @Value("${ops-agent.agent.max-steps:6}") int maxSteps) {
         this.chatModel = chatModel;
         this.toolRegistry = toolRegistry;
         this.conversationMemory = conversationMemory;
         this.maxSteps = maxSteps;
-    }
-
-    @Override
-    public String name() {
-        return NAME;
     }
 
     // ==================== 同步版 ====================
@@ -112,14 +93,13 @@ public class FcAgent implements DiagnosisEngine {
      * @param conversationId 会话 ID，用于取历史记忆；为空表示单次对话
      * @param question       用户的自然语言提问
      */
-    @Override
     public DiagnoseResponse diagnose(String conversationId, String question) {
         long begin = System.currentTimeMillis();
-        List<ReActStep> trace = new ArrayList<>();
+        List<AgentStep> trace = new ArrayList<>();
         List<ToolInvocation> toolInvocations = new ArrayList<>();
         UsageCounter usage = new UsageCounter();
 
-        // ---------- 组装初始消息（与 ReAct 引擎完全相同的记忆/问题拼法）----------
+        // ---------- 组装初始消息（历史记忆 + 当前问题）----------
         List<Message> messages = new ArrayList<>();
         messages.add(new SystemMessage(buildSystemPrompt()));
         messages.add(new UserMessage(buildUserMessage(conversationId, question)));
@@ -142,7 +122,7 @@ public class FcAgent implements DiagnosisEngine {
             if (toolCalls == null || toolCalls.isEmpty()) {
                 log.info("第 {} 轮 模型直接输出最终诊断报告，循环结束", step);
                 String answer = text == null ? "" : text;
-                trace.add(new ReActStep(step, null, null, null, FINAL_STEP_OBSERVATION, llmMs, 0L, true));
+                trace.add(new AgentStep(step, null, null, null, FINAL_STEP_OBSERVATION, llmMs, 0L, true));
                 conversationMemory.append(conversationId, question, answer);
                 return buildResponse(conversationId, question, STATUS_FINISHED, answer, step, begin,
                         trace, usage, toolInvocations);
@@ -160,7 +140,7 @@ public class FcAgent implements DiagnosisEngine {
                 // 模型看到后可以自己换参数或换工具重试
                 ToolExecution execution = toolRegistry.executeWithStats(toolCall.name(), toolCall.arguments());
                 String observation = execution.observation();
-                trace.add(new ReActStep(step, text, toolCall.name(), toolCall.arguments(), observation,
+                trace.add(new AgentStep(step, text, toolCall.name(), toolCall.arguments(), observation,
                         llmMs, execution.costMs(), execution.success()));
                 toolInvocations.add(new ToolInvocation(toolCall.name(), execution.costMs(), execution.success()));
                 toolResponses.add(new ToolResponseMessage.ToolResponse(
@@ -185,10 +165,9 @@ public class FcAgent implements DiagnosisEngine {
      * （否则 tool_calls 的 arguments 在流里是一段一段的，没法直接执行）。
      * 循环逻辑与同步版一致。
      */
-    @Override
     public DiagnoseResponse diagnoseStream(String conversationId, String question, AgentEventSink sink) {
         long begin = System.currentTimeMillis();
-        List<ReActStep> trace = new ArrayList<>();
+        List<AgentStep> trace = new ArrayList<>();
         List<ToolInvocation> toolInvocations = new ArrayList<>();
         UsageCounter usage = new UsageCounter();
 
@@ -218,7 +197,7 @@ public class FcAgent implements DiagnosisEngine {
                 // ---- 情况 1：模型直接给出最终报告 ----
                 if (toolCalls == null || toolCalls.isEmpty()) {
                     String answer = text == null ? "" : text;
-                    ReActStep stepRecord = new ReActStep(step, null, null, null, FINAL_STEP_OBSERVATION,
+                    AgentStep stepRecord = new AgentStep(step, null, null, null, FINAL_STEP_OBSERVATION,
                             llmMs, 0L, true);
                     trace.add(stepRecord);
                     sink.onStep(stepRecord);
@@ -243,7 +222,7 @@ public class FcAgent implements DiagnosisEngine {
                             execution.costMs(), execution.success());
                     toolInvocations.add(invocation);
                     sink.onToolEnd(step, invocation);
-                    ReActStep stepRecord = new ReActStep(step, text, toolCall.name(),
+                    AgentStep stepRecord = new AgentStep(step, text, toolCall.name(),
                             toolCall.arguments(), execution.observation(),
                             llmMs, execution.costMs(), execution.success());
                     trace.add(stepRecord);
@@ -321,7 +300,7 @@ public class FcAgent implements DiagnosisEngine {
      * 模型没有工具可调，只能输出文本报告。
      */
     private DiagnoseResponse forceFinalAnswer(String conversationId, String question,
-                                              List<Message> messages, List<ReActStep> trace,
+                                              List<Message> messages, List<AgentStep> trace,
                                               long begin, AgentEventSink sink,
                                               UsageCounter usage, List<ToolInvocation> toolInvocations) {
         messages.add(new UserMessage(MAX_STEPS_PROMPT));
@@ -339,10 +318,10 @@ public class FcAgent implements DiagnosisEngine {
         long llmMs = elapsedMs(llmBegin);
         answer = answer == null ? "" : answer;
 
-        // 轮次口径与 ReAct 引擎对齐：steps = 大模型调用轮数（循环次数），
-        // 不是 trace 条数 —— FC 一轮可能并行调多个工具，trace 条数会大于轮数。
+        // steps = 大模型调用轮数（循环次数），不是 trace 条数 ——
+        // 一轮可能并行调多个工具，trace 条数会大于轮数。
         int finalRound = maxSteps + 1;
-        ReActStep stepRecord = new ReActStep(finalRound, null, null, null,
+        AgentStep stepRecord = new AgentStep(finalRound, null, null, null,
                 "（达到最大轮次，强制收敛）", llmMs, 0L, true);
         trace.add(stepRecord);
         if (sink != null) {
@@ -382,7 +361,7 @@ public class FcAgent implements DiagnosisEngine {
 
     /**
      * 系统提示词 —— 原生 Function Calling 模式下，工具清单由 tools 协议字段自动注入，
-     * 不需要像 ReAct 那样把工具清单写进提示词，提示词只保留角色、铁律和报告格式。
+     * 不需要写进提示词，提示词只保留角色、铁律和报告格式。
      */
     private String buildSystemPrompt() {
         return """
@@ -408,7 +387,7 @@ public class FcAgent implements DiagnosisEngine {
                 """.formatted(maxSteps);
     }
 
-    /** 用户消息 = 历史记忆 + 当前问题（与 ReAct 引擎保持一致，保证对照公平） */
+    /** 用户消息 = 历史记忆 + 当前问题 */
     private String buildUserMessage(String conversationId, String question) {
         String history = conversationMemory.render(conversationId);
         return (history.isEmpty() ? "" : history + "\n")
@@ -416,9 +395,9 @@ public class FcAgent implements DiagnosisEngine {
     }
 
     private DiagnoseResponse buildResponse(String conversationId, String question, String status,
-                                           String answer, int steps, long begin, List<ReActStep> trace,
+                                           String answer, int steps, long begin, List<AgentStep> trace,
                                            UsageCounter usage, List<ToolInvocation> toolInvocations) {
-        return new DiagnoseResponse(conversationId, question, name(), status, answer,
+        return new DiagnoseResponse(conversationId, question, "fc", status, answer,
                 steps, System.currentTimeMillis() - begin, usage.toTokenUsage(),
                 List.copyOf(toolInvocations), trace, MDC.get("traceId"));
     }
