@@ -119,7 +119,7 @@ P1 阶段曾在同一套 `OpsTool` 定义上并列实现两种协议：手写文
 
 **⑧ 检索三模式：keyword / vector / hybrid，用评测集说话**
 
-`/api/rag/search` 支持 `mode=keyword`（Jieba 分词 + 加权打分 + 覆盖度加成）、`mode=vector`（通义 embedding + Redis Stack HNSW）、`mode=hybrid`（两路 RRF 融合）。20 题评测集（`eval/`）支持三模式对照：实测 6 篇文档的小库上 keyword 已接近上限，向量检索没有带来 B 档提升且平均耗时从 9ms 涨到 132ms（在线 embedding 调用）——这是"先度量再改架构"的证据。向量不可用时自动回退 keyword。
+`/api/rag/search` 支持 `mode=keyword`（Jieba 分词 + 加权打分 + 覆盖度加成）、`mode=vector`（通义 embedding + Redis Stack HNSW）、`mode=hybrid`（两路 RRF 融合）。20 题评测集（`eval/`）支持三模式对照：早期 6 篇种子文档的小库实测 keyword 已接近上限，向量检索没有带来 B 档提升且平均耗时从 9ms 涨到 132ms（在线 embedding 调用）——这是"先度量再改架构"的证据（评测基线是当时的 6 篇种子库；随后 `knowledge/` 已新增 12 篇短链真实运维手册，共 18 篇文档）。向量不可用时自动回退 keyword。
 
 ---
 
@@ -230,7 +230,7 @@ curl "...?token=demo-token-123"
 **数据源（默认可直接跑，也支持真实数据）**
 
 - 日志：`log-service` 支持 `LOG_SOURCE=mock`（内存模板合成，默认）和 `LOG_SOURCE=file`（读取被监控短链接项目的真实日志文件 `SHORTLINK_LOG_FILE`，默认 `../short-link/logs/shortlink.log`）；被监控项目的 `logging.file.name` 已配置为 `logs/shortlink.log`，行格式与本项目解析器对齐。
-- 知识库：`rag-service` 启动时自动执行 `schema.sql/data.sql`（6 篇种子文档），并可从 `knowledge/` 目录导入 Markdown 运维手册（`# 标题` + `分类:` + `关键词:` + `## 现象/根因/处置`），支持 `POST /api/rag/documents` 单篇导入与 `POST /api/rag/import` 目录导入，导入后自动重建向量索引。
+  - 知识库：`rag-service` 启动时自动执行 `schema.sql/data.sql`（6 篇种子文档），并可从 `knowledge/` 目录导入 Markdown 运维手册（`# 标题` + `分类:` + `关键词:` + `## 现象/根因/处置`）。当前 `knowledge/` 有 12 篇短链服务真实运维手册（覆盖 Redisson 锁超时、布隆过滤器穿透、雪花 ID 时钟回拨、创建限流、MQ 幂等、统计同步、过期清理、虚拟线程 pinning、Redis 统计内存、DLQ 等），导入后共 18 篇文档；支持 `POST /api/rag/documents` 单篇导入与 `POST /api/rag/import` 目录导入，导入后自动重建向量索引。
 
 **调用示例**
 
@@ -348,7 +348,7 @@ agent_cloud/
 │       ├── memory/ConversationMemory   对话记忆
 │       └── controller/AgentController  4 个对外接口（含 SSE）
 │   ├── src/main/resources/static/index.html   零构建 SSE 演示页
-│   └── src/test/java/.../      单元测试（ToolRegistry / FcAgent / ConversationMemory）
+│   └── src/test/java/.../      单元测试（ToolRegistry / FcAgent / ContextTrimmer / RetryPolicy / ConversationMemory）
 ├── log-service/                8082  日志检索（mock / file 两种来源）
 │   └── src/test/java/.../      FileLogRepositoryTest
 ├── rag-service/                8083  知识库检索（keyword / vector / hybrid 三模式 + Markdown 导入）
@@ -408,10 +408,12 @@ agent_cloud/
 mvn -B test
 ```
 
-共 22 个单元测试：agent-core 11（ToolRegistry 5 / FcAgent 3 / ConversationMemory 3）、gateway 5、log-service 3、rag-service 3。
+共 31 个单元测试：agent-core 20（ToolRegistry 5 / FcAgent 5 / ConversationMemory 3 / ContextTrimmer 4 / RetryPolicy 3）、gateway 5、log-service 3、rag-service 3。
 覆盖点：
 
-- `FcAgentTest`：脚本化假 ChatModel 驱动完整 Function Calling 循环（工具调用 → 最终结论、max-steps=1 强制收敛、未知工具错误 Observation）；
+- `FcAgentTest`：脚本化假 ChatModel 驱动完整 Function Calling 循环（工具调用 → 最终结论、max-steps=1 强制收敛、未知工具错误 Observation、可重试异常重试成功、总超时）；
+- `ContextTrimmerTest`：按 token 预算裁剪历史、保留 System 与首个 User、tool_calls 与 ToolResponse 成组不拆；
+- `RetryPolicyTest`：可重试异常判断（超时/IO/限流）、不可重试异常、嵌套 cause；
 - `ToolRegistryTest`：注册 / 执行 / 耗时 / 异常转 Observation / 重复工具名 fail-fast / 适配为 ToolCallback；
 - `GatewayFiltersTest`：401、Bearer、`?token=`、OPTIONS 与白名单、令牌桶 burst 后 429 + Retry-After；
 - `FileLogRepositoryTest`：主行 + 续行堆栈 + traceId 解析、关键词大小写无关、服务过滤、文件缺失；
@@ -426,7 +428,7 @@ mvn -B test
 - [ ] **限流是进程内的**，网关多实例部署时放行量会翻倍 → 换 Redis + Lua 或 Sentinel
 - [ ] **对话记忆在 JVM 内存里**，水平扩容后会话会漂移 → 换 Redis（`ConversationMemory` 接口已隔离）
 - [~] **可观测性**：已有每步 LLM/工具耗时（`trace.llmMs/toolMs/toolSuccess`）、token 用量（`usage`，eval 汇总 `avgTokens/avgLlmMs/avgToolMs`）、工具调用明细（`toolInvocations`）、分布式 traceId（网关 `X-Trace-Id` → 下游 MDC → Feign 透传，日志 pattern 带 `%X{traceId:-}`，`DiagnoseResponse.traceId`）与 Actuator 健康检查（四服务 `/actuator/health`，网关白名单放行）；还没有 Micrometer 指标、SkyWalking APM、SSE 心跳 → 下一步 Micrometer Tracing / SkyWalking
-- [ ] **没有熔断/重试退避**：Feign 工具异常已实测会转成错误 Observation 回灌（超时 15.06s / 连接拒绝 0.02s，日志挂掉时 5 轮 23.4s 仍 FINISHED），但缺 Resilience4j/Sentinel 熔断与退避，模型会重复调用消耗轮次 → 见 `eval/boundary-test.md`
+- [~] **超时/重试/上下文裁剪/背压已实现，熔断未做**：`FcAgent` 支持总超时（默认 60s）、模型调用重试（3 次指数退避）、上下文裁剪（12000 tokens / 保留最近 8 条消息）与有界线程池背压（满队列返回 429 `RATE_LIMITED`）；Feign 工具异常仍转错误 Observation 回灌（超时 15.06s / 连接拒绝 0.02s，日志挂掉时 5 轮 23.4s 仍 FINISHED）；仍缺 Resilience4j/Sentinel 熔断、同参工具去重与 token 费用预算 → 见 `eval/boundary-test.md`
 - [ ] **关键词召回用 `LIKE '%x%'`**，无法走索引，文档量上万会成瓶颈（已加向量 + 混合检索，仍缺 Rerank / ES）
 - [x] **效果评估**：`eval/` 已有 20 题评测集（检索 hit@1/hit@3/MRR/P95 + e2e 工具选择/轮数/延迟/平均 Token/平均 LLM 耗时/平均工具耗时），支持三模式 + 历史双引擎对照数据 + 失败边界实验（`eval/boundary-test.md`）；当前代码仅保留 Function Calling → 待补：真实 ELK 数据
 - [ ] **没有契约测试** → 服务间靠 JSON 字段约定，已提供 OpenAPI 文档（springdoc），生产应上 Spring Cloud Contract 或 OpenAPI 生成代码
