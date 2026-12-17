@@ -21,15 +21,20 @@ import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.model.MessageAggregator;
 import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
+import org.springframework.ai.model.tool.ToolCallingManager;
+import org.springframework.ai.model.tool.ToolExecutionResult;
 import org.springframework.stereotype.Component;
 import reactor.core.publisher.Flux;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -39,12 +44,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <h3>它是怎么工作的？</h3>
  * 把工具定义（JSON Schema）作为 OpenAI 的 {@code tools} 参数发给模型，模型返回结构化的
- * {@code tool_calls}（id/name/arguments）。我们手动执行这些工具调用，把结果作为
- * {@code ToolResponseMessage} 回灌，直到模型不再发起工具调用、直接输出最终报告。
- *
- * <p>之所以关闭 Spring AI 的内部自动执行（{@code internalToolExecutionEnabled=false}），
- * 是为了自己掌控循环：记录每轮大模型耗时、每次工具调用耗时与成败，并把每一步轨迹
- * 记录成 {@link AgentStep} 返回前端。
+ * {@code tool_calls}（id/name/arguments）。工具执行与结果回灌（执行 tool_calls → 生成
+ * ToolResponseMessage）交给 Spring AI 2.0 的 {@link ToolCallingManager}，我们保留外层轮次循环，
+ * 这样才能记录每轮大模型耗时、每次工具调用耗时与成败，并把每一步轨迹记录成 {@link AgentStep} 返回前端。
  *
  * <h3>消息序列长什么样？</h3>
  * <pre>
@@ -54,8 +56,8 @@ import java.util.concurrent.atomic.AtomicReference;
  *       response = chatModel.call(Prompt(messages, toolsOptions))
  *       assistant = response.getResult().getOutput()
  *       if (assistant.getToolCalls().isEmpty()) return assistant.getText()   // 最终报告
- *       messages.add(assistant)                                             // 模型发起 tool_calls
- *       messages.add(ToolResponseMessage(toolResults...))                   // 工具结果回灌
+ *       result = toolCallingManager.executeToolCalls(prompt, response)       // 执行工具 + 生成 tool 消息
+ *       messages = result.conversationHistory()                             // 回灌下一轮
  *   }
  * </pre>
  */
@@ -75,6 +77,7 @@ public class FcAgent {
     private static final String FINAL_STEP_OBSERVATION = "（Function Calling：模型直接输出诊断报告）";
 
     private final ChatModel chatModel;
+    private final ToolCallingManager toolCallingManager;
     private final ToolRegistry toolRegistry;
     private final ConversationMemory conversationMemory;
     private final OpsAgentProperties properties;
@@ -83,10 +86,12 @@ public class FcAgent {
     private final int maxSteps;
 
     public FcAgent(ChatModel chatModel,
+                   ToolCallingManager toolCallingManager,
                    ToolRegistry toolRegistry,
                    ConversationMemory conversationMemory,
                    OpsAgentProperties properties) {
         this.chatModel = chatModel;
+        this.toolCallingManager = toolCallingManager;
         this.toolRegistry = toolRegistry;
         this.conversationMemory = conversationMemory;
         this.properties = properties;
@@ -113,7 +118,7 @@ public class FcAgent {
         messages.add(new SystemMessage(buildSystemPrompt()));
         messages.add(new UserMessage(buildUserMessage(conversationId, question)));
 
-        // tools 选项：把工具定义随请求发给模型，同时关闭框架自动执行（手动执行才能记录 trace）
+        // tools 选项：把工具定义随请求发给模型（工具执行交给 ToolCallingManager）
         ChatOptions toolsOptions = toolOptions();
 
         for (int step = 1; step <= maxSteps; step++) {
@@ -123,8 +128,9 @@ public class FcAgent {
                     properties.context().keepRecentMessages());
             log.info("===== FC 第 {}/{} 轮，开始调用大模型 =====", step, maxSteps);
 
+            Prompt prompt = new Prompt(messages, toolsOptions);
             long llmBegin = System.nanoTime();
-            ChatResponse response = callModel(messages, toolsOptions, usage, ctx);
+            ChatResponse response = callModel(prompt, usage, ctx);
             long llmMs = elapsedMs(llmBegin);
             checkDeadline(ctx);
             AssistantMessage assistant = response.getResult().getOutput();
@@ -141,27 +147,49 @@ public class FcAgent {
                         trace, usage, toolInvocations);
             }
 
-            // ---- 情况 2：模型请求调用工具（一次可能并行多个）----
-            // 先把"模型发起调用的这条消息"原样放进上下文：它携带 tool_calls，且带 id，
-            // 后面的 ToolResponseMessage 必须用相同的 id 才能对应上，否则下一轮请求会被模型 API 拒绝。
-            messages.add(assistant);
-            List<ToolResponseMessage.ToolResponse> toolResponses = new ArrayList<>();
-            for (AssistantMessage.ToolCall toolCall : toolCalls) {
-                checkDeadline(ctx);
-                log.info("第 {} 轮 模型发起工具调用: {}({})",
-                        step, toolCall.name(), toolCall.arguments());
-                // 工具执行失败也会得到一句错误文本 Observation，不会打断循环，
-                // 模型看到后可以自己换参数或换工具重试
-                ToolExecution execution = toolRegistry.executeWithStats(toolCall.name(), toolCall.arguments());
-                String observation = execution.observation();
-                trace.add(new AgentStep(step, text, toolCall.name(), toolCall.arguments(), observation,
-                        llmMs, execution.costMs(), execution.success()));
-                toolInvocations.add(new ToolInvocation(toolCall.name(), execution.costMs(), execution.success()));
-                toolResponses.add(new ToolResponseMessage.ToolResponse(
-                        toolCall.id(), toolCall.name(), observation));
+            // ---- 情况 2：模型请求调用工具（一次可能多个）：协议细节交给 ToolCallingManager ----
+            // 它负责执行每个 tool_call、按 id 生成 ToolResponseMessage，并返回新的消息历史。
+            // 模型可能幻觉出未注册的工具名，框架此时会抛 IllegalStateException；
+            // 为了保持“工具异常转为错误 Observation 回灌”的约定，这种情况降级为手动执行。
+            ToolExecutionResult result = null;
+            if (toolCalls.stream().allMatch(toolCall -> toolRegistry.contains(toolCall.name()))) {
+                ToolInvocationRecorder.start();
+                try {
+                    result = toolCallingManager.executeToolCalls(prompt, response);
+                } catch (RuntimeException e) {
+                    ToolInvocationRecorder.drain();
+                    log.warn("ToolCallingManager 执行失败，降级为手动执行工具: {}", e.getMessage());
+                }
             }
-            // 把所有工具结果作为一条 ToolResponseMessage 回灌，模型下一轮据此继续推理
-            messages.add(ToolResponseMessage.builder().responses(toolResponses).build());
+            if (result == null) {
+                messages = fallbackExecuteTools(step, text, llmMs, assistant, toolCalls,
+                        trace, toolInvocations, null);
+                continue;
+            }
+            List<ToolInvocation> recorded = ToolInvocationRecorder.drain();
+            Map<String, String> observations = observationsFromHistory(result.conversationHistory());
+
+            for (int i = 0; i < toolCalls.size(); i++) {
+                AssistantMessage.ToolCall toolCall = toolCalls.get(i);
+                ToolInvocation invocation = i < recorded.size()
+                        ? recorded.get(i) : new ToolInvocation(toolCall.name(), 0L, true);
+                toolInvocations.add(invocation);
+                trace.add(new AgentStep(step, text, toolCall.name(), toolCall.arguments(),
+                        observations.getOrDefault(toolCall.id(), ""), llmMs,
+                        invocation.costMs(), invocation.success()));
+            }
+
+            // 工具被标记为 returnDirect 时，直接把工具返回的内容当作最终答案
+            if (result.returnDirect()) {
+                List<Generation> generations = ToolExecutionResult.buildGenerations(result);
+                String answer = generations.isEmpty() ? "" : generations.get(0).getOutput().getText();
+                conversationMemory.append(conversationId, question, answer);
+                return buildResponse(conversationId, question, STATUS_FINISHED, answer, step, begin,
+                        trace, usage, toolInvocations);
+            }
+
+            // 下一轮的消息历史由框架根据 tool_calls 与工具响应拼好
+            messages = new ArrayList<>(result.conversationHistory());
         }
 
         // ---------- 轮次用尽仍未收敛：强制收尾，保证接口永远有结果返回 ----------
@@ -204,8 +232,9 @@ public class FcAgent {
                         properties.context().keepRecentMessages());
                 log.info("===== FC 流式 第 {}/{} 轮 =====", step, maxSteps);
 
+                Prompt prompt = new Prompt(messages, toolsOptions);
                 long llmBegin = System.nanoTime();
-                ChatResponse full = streamModel(messages, toolsOptions, sink, usage, ctx);
+                ChatResponse full = streamModel(prompt, sink, usage, ctx);
                 long llmMs = elapsedMs(llmBegin);
                 checkDeadline(ctx);
                 sink.onRound(step, llmMs);
@@ -227,30 +256,50 @@ public class FcAgent {
                     return response;
                 }
 
-                // ---- 情况 2：模型发起工具调用 ----
-                messages.add(assistant);
-                List<ToolResponseMessage.ToolResponse> toolResponses = new ArrayList<>();
+                // ---- 情况 2：模型发起工具调用：执行与回灌交给 ToolCallingManager ----
+                boolean allKnown = toolCalls.stream().allMatch(toolCall -> toolRegistry.contains(toolCall.name()));
                 for (AssistantMessage.ToolCall toolCall : toolCalls) {
-                    if (sink.isCancelled()) {
-                        log.info("客户端已断开，停止执行剩余工具调用");
-                        return null;
-                    }
-                    checkDeadline(ctx);
                     sink.onToolStart(step, toolCall.name(), toolCall.arguments());
-                    ToolExecution execution = toolRegistry.executeWithStats(toolCall.name(), toolCall.arguments());
-                    ToolInvocation invocation = new ToolInvocation(toolCall.name(),
-                            execution.costMs(), execution.success());
+                }
+                ToolExecutionResult result = null;
+                if (allKnown) {
+                    ToolInvocationRecorder.start();
+                    try {
+                        result = toolCallingManager.executeToolCalls(prompt, full);
+                    } catch (RuntimeException e) {
+                        ToolInvocationRecorder.drain();
+                        log.warn("ToolCallingManager 执行失败，降级为手动执行工具: {}", e.getMessage());
+                    }
+                }
+                if (result == null) {
+                    messages = fallbackExecuteTools(step, text, llmMs, assistant, toolCalls,
+                            trace, toolInvocations, sink);
+                    continue;
+                }
+                List<ToolInvocation> recorded = ToolInvocationRecorder.drain();
+                Map<String, String> observations = observationsFromHistory(result.conversationHistory());
+                for (int i = 0; i < toolCalls.size(); i++) {
+                    AssistantMessage.ToolCall toolCall = toolCalls.get(i);
+                    ToolInvocation invocation = i < recorded.size()
+                            ? recorded.get(i) : new ToolInvocation(toolCall.name(), 0L, true);
                     toolInvocations.add(invocation);
                     sink.onToolEnd(step, invocation);
                     AgentStep stepRecord = new AgentStep(step, text, toolCall.name(),
-                            toolCall.arguments(), execution.observation(),
-                            llmMs, execution.costMs(), execution.success());
+                            toolCall.arguments(), observations.getOrDefault(toolCall.id(), ""),
+                            llmMs, invocation.costMs(), invocation.success());
                     trace.add(stepRecord);
                     sink.onStep(stepRecord);
-                    toolResponses.add(new ToolResponseMessage.ToolResponse(
-                            toolCall.id(), toolCall.name(), execution.observation()));
                 }
-                messages.add(ToolResponseMessage.builder().responses(toolResponses).build());
+                if (result.returnDirect()) {
+                    List<Generation> generations = ToolExecutionResult.buildGenerations(result);
+                    String answer = generations.isEmpty() ? "" : generations.get(0).getOutput().getText();
+                    conversationMemory.append(conversationId, question, answer);
+                    DiagnoseResponse response = buildResponse(conversationId, question, STATUS_FINISHED,
+                            answer, step, begin, trace, usage, toolInvocations);
+                    sink.onDone(response);
+                    return response;
+                }
+                messages = new ArrayList<>(result.conversationHistory());
             }
 
             // ---- 轮次用尽：流式强制收尾 ----
@@ -284,9 +333,8 @@ public class FcAgent {
      * <p>注意 {@link MessageAggregator#aggregate} 的用法：返回的 Flux 仍然是原来的分片流，
      * 只是多挂了回调；流结束时回调把聚合好的 {@link ChatResponse} 塞进 {@code aggregated}。
      */
-    private ChatResponse streamAssistant(List<Message> messages, ChatOptions options, AgentEventSink sink,
+    private ChatResponse streamAssistant(Prompt prompt, AgentEventSink sink,
                                         UsageCounter usage, RunContext ctx, AtomicBoolean emitted) {
-        Prompt prompt = (options == null) ? new Prompt(messages) : new Prompt(messages, options);
         Flux<ChatResponse> flux = chatModel.stream(prompt);
 
         AtomicReference<ChatResponse> aggregated = new AtomicReference<>();
@@ -338,13 +386,14 @@ public class FcAgent {
         messages.add(new UserMessage(MAX_STEPS_PROMPT));
         checkDeadline(ctx);
 
+        Prompt finalPrompt = new Prompt(messages, chatModel.getOptions());
         String answer;
         long llmBegin = System.nanoTime();
         if (sink == null) {
-            ChatResponse response = callModel(messages, null, usage, ctx);
+            ChatResponse response = callModel(finalPrompt, usage, ctx);
             answer = response.getResult().getOutput().getText();
         } else {
-            ChatResponse full = streamModel(messages, null, sink, usage, ctx);
+            ChatResponse full = streamModel(finalPrompt, sink, usage, ctx);
             answer = full.getResult().getOutput().getText();
         }
         long llmMs = elapsedMs(llmBegin);
@@ -401,8 +450,7 @@ public class FcAgent {
     }
 
     /** 同步调用模型：可重试异常按指数退避重试，耗尽或不可重试包装成 ModelCallException */
-    private ChatResponse callModel(List<Message> messages, ChatOptions options, UsageCounter usage, RunContext ctx) {
-        Prompt prompt = (options == null) ? new Prompt(messages) : new Prompt(messages, options);
+    private ChatResponse callModel(Prompt prompt, UsageCounter usage, RunContext ctx) {
         int maxAttempts = properties.retry().maxAttempts();
         long backoffMs = properties.retry().initialBackoff().toMillis();
         for (int attempt = 1; ; attempt++) {
@@ -427,7 +475,7 @@ public class FcAgent {
     }
 
     /** 流式调用模型：只有在尚未吐出任何 token 时才重试，避免前端看到重复内容 */
-    private ChatResponse streamModel(List<Message> messages, ChatOptions options, AgentEventSink sink,
+    private ChatResponse streamModel(Prompt prompt, AgentEventSink sink,
                                      UsageCounter usage, RunContext ctx) {
         int maxAttempts = properties.retry().maxAttempts();
         long backoffMs = properties.retry().initialBackoff().toMillis();
@@ -435,7 +483,7 @@ public class FcAgent {
             checkDeadline(ctx);
             AtomicBoolean emitted = new AtomicBoolean(false);
             try {
-                return streamAssistant(messages, options, sink, usage, ctx, emitted);
+                return streamAssistant(prompt, sink, usage, ctx, emitted);
             } catch (CancellationException e) {
                 throw e;
             } catch (AgentTimeoutException e) {
@@ -457,21 +505,16 @@ public class FcAgent {
     /**
      * 原生 Function Calling 的选项。
      *
-     * <ul>
-     *   <li>{@code toolCallbacks}：把工具定义（JSON Schema）随请求发给模型；</li>
-     *   <li>{@code internalToolExecutionEnabled(false)}：<b>关闭 Spring AI 的内部自动执行</b>。
-     *       如果不关，框架会在 ChatModel 内部自动跑完工具循环并直接返回最终文本，
-     *       我们就看不到每一轮调用了什么工具，也就没法记录 trace 给前端。</li>
-     * </ul>
-     *
-     * <p>模型名 / temperature / max-tokens 等其它参数不在这里设置（保持 null），
-     * 框架会从 application.yml 的 {@code spring.ai.openai.chat.options} 默认值合并进来。
+     * <p>以模型的默认 options 为基准（保住 application.yml 的 {@code spring.ai.openai.chat.*} 配置），
+     * 只追加 {@code toolCallbacks}（工具定义 JSON Schema）。工具执行不再靠开关控制：
+     * 外层调用 {@link ToolCallingManager} 手动执行，{@code ChatModel.call} 只负责返回原始响应。
      */
     private ChatOptions toolOptions() {
-        return ToolCallingChatOptions.builder()
-                .toolCallbacks(toolRegistry.asToolCallbacks())
-                .internalToolExecutionEnabled(false)
-                .build();
+        ChatOptions.Builder<?> builder = chatModel.getOptions().mutate();
+        if (builder instanceof ToolCallingChatOptions.Builder<?> toolBuilder) {
+            return toolBuilder.toolCallbacks(toolRegistry.asToolCallbacks()).build();
+        }
+        throw new IllegalStateException("当前 ChatModel 不支持工具调用: " + chatModel.getClass().getName());
     }
 
     /**
@@ -507,6 +550,51 @@ public class FcAgent {
         String history = conversationMemory.render(conversationId);
         return (history.isEmpty() ? "" : history + "\n")
                 + "【当前问题】\n" + question;
+    }
+
+    /** 从工具执行后的消息历史里提取每个 tool_call 的响应文本（key = tool_call id） */
+    private Map<String, String> observationsFromHistory(List<Message> history) {
+        Map<String, String> observations = new HashMap<>();
+        for (Message message : history) {
+            if (message instanceof ToolResponseMessage toolResponseMessage) {
+                for (ToolResponseMessage.ToolResponse toolResponse : toolResponseMessage.getResponses()) {
+                    observations.put(toolResponse.id(), toolResponse.responseData());
+                }
+            }
+        }
+        return observations;
+    }
+
+    /**
+     * 手动执行工具调用并构造回灌消息：模型幻觉出未注册工具、或 ToolCallingManager 抛异常时的兜底路径。
+     * 未知工具由 ToolRegistry 返回可读的错误文本，模型下一轮可以据此自我修正。
+     * 流式场景的 onToolStart 由调用方在进入本方法前发出。
+     */
+    private List<Message> fallbackExecuteTools(int step, String text, long llmMs,
+                                               AssistantMessage assistant,
+                                               List<AssistantMessage.ToolCall> toolCalls,
+                                               List<AgentStep> trace,
+                                               List<ToolInvocation> toolInvocations,
+                                               AgentEventSink sink) {
+        List<Message> next = new ArrayList<>();
+        next.add(assistant);
+        List<ToolResponseMessage.ToolResponse> responses = new ArrayList<>();
+        for (AssistantMessage.ToolCall toolCall : toolCalls) {
+            ToolExecution execution = toolRegistry.executeWithStats(toolCall.name(), toolCall.arguments());
+            ToolInvocation invocation = new ToolInvocation(toolCall.name(), execution.costMs(), execution.success());
+            toolInvocations.add(invocation);
+            AgentStep stepRecord = new AgentStep(step, text, toolCall.name(), toolCall.arguments(),
+                    execution.observation(), llmMs, execution.costMs(), execution.success());
+            trace.add(stepRecord);
+            if (sink != null) {
+                sink.onToolEnd(step, invocation);
+                sink.onStep(stepRecord);
+            }
+            responses.add(new ToolResponseMessage.ToolResponse(toolCall.id(), toolCall.name(),
+                    execution.observation()));
+        }
+        next.add(ToolResponseMessage.builder().responses(responses).build());
+        return next;
     }
 
     private DiagnoseResponse buildResponse(String conversationId, String question, String status,

@@ -16,52 +16,56 @@ spring:
         group: DEFAULT_GROUP
 
     gateway:
-      fail-on-route-definition-error: false
+      # Spring Cloud Gateway 5.0（Spring Cloud 2025.1）把服务端配置前缀从
+      # spring.cloud.gateway.* 挪到了 spring.cloud.gateway.server.webflux.*
+      server:
+        webflux:
+          fail-on-route-definition-error: false
 
-      # ==================== 路由规则 ====================
-      # uri 不写死，而是引用下面的 ops-gateway.upstream.*：
-      #   默认值 lb://xxx  = 走 Nacos 服务发现（微服务正常形态）
-      #   本地调试可以启动时覆盖成 http://127.0.0.1:8081（见 application-local.yml），
-      #   这样"没起 Nacos 也想验证网关功能"时不用改代码、不用改路由
-      routes:
-        # 智能体核心：自然语言诊断入口，也是 SSE 流式接口所在的路径
-        - id: agent-core
-          uri: ${ops-gateway.upstream.agent-core}
-          predicates:
-            - Path=/api/agent/**
+          # ==================== 路由规则 ====================
+          # uri 不写死，而是引用下面的 ops-gateway.upstream.*：
+          #   默认值 lb://xxx  = 走 Nacos 服务发现（微服务正常形态）
+          #   本地调试可以启动时覆盖成 http://127.0.0.1:8081（见 application-local.yml），
+          #   这样"没起 Nacos 也想验证网关功能"时不用改代码、不用改路由
+          routes:
+            # 智能体核心：自然语言诊断入口，也是 SSE 流式接口所在的路径
+            - id: agent-core
+              uri: ${ops-gateway.upstream.agent-core}
+              predicates:
+                - Path=/api/agent/**
 
-        # 日志检索：直接开放，方便单独调试（排查问题时很有用）
-        - id: log-service
-          uri: ${ops-gateway.upstream.log-service}
-          predicates:
-            - Path=/api/logs/**
+            # 日志检索：直接开放，方便单独调试（排查问题时很有用）
+            - id: log-service
+              uri: ${ops-gateway.upstream.log-service}
+              predicates:
+                - Path=/api/logs/**
 
-        # 知识库检索：同上
-        - id: rag-service
-          uri: ${ops-gateway.upstream.rag-service}
-          predicates:
-            - Path=/api/rag/**
+            # 知识库检索：同上
+            - id: rag-service
+              uri: ${ops-gateway.upstream.rag-service}
+              predicates:
+                - Path=/api/rag/**
 
-      # ==================== SSE 相关注意事项（很重要）====================
-      # /api/agent/diagnose/stream 返回 text/event-stream，走上面 agent-core 那条路由即可，
-      # 不需要单独配路由。但有三条红线不能碰，否则流式会变成"憋一大口再吐出来"甚至直接断流：
-      #   1) 不要配 spring.cloud.gateway.httpclient.response-timeout：
-      #      它会给整个响应设一个硬超时，长时间的大模型流式输出会被中途掐断；
-      #   2) 不要在 SSE 路由上挂任何"改写响应体"的过滤器
-      #      （ModifyResponseBody / DedupeResponseHeader 等），它们需要把响应读完整才能改；
-      #   3) 不要在网关层开响应压缩（gzip），压缩器会缓冲数据等凑够一批才发。
-      # 反过来说，这也是"网关该不该做业务逻辑"的一个注脚：
-      # 越简单的网关越不容易破坏流式协议。
+          # ==================== SSE 相关注意事项（很重要）====================
+          # /api/agent/diagnose/stream 返回 text/event-stream，走上面 agent-core 那条路由即可，
+          # 不需要单独配路由。但有三条红线不能碰，否则流式会变成"憋一大口再吐出来"甚至直接断流：
+          #   1) 不要配 httpclient 的 response-timeout：
+          #      它会给整个响应设一个硬超时，长时间的大模型流式输出会被中途掐断；
+          #   2) 不要在 SSE 路由上挂任何"改写响应体"的过滤器
+          #      （ModifyResponseBody / DedupeResponseHeader 等），它们需要把响应读完整才能改；
+          #   3) 不要在网关层开响应压缩（gzip），压缩器会缓冲数据等凑够一批才发。
+          # 反过来说，这也是"网关该不该做业务逻辑"的一个注脚：
+          # 越简单的网关越不容易破坏流式协议。
 
-      globalcors:
-        add-to-simple-url-handler-mapping: true
-        cors-configurations:
-          '[/**]':
-            allowedOriginPatterns: "*"
-            allowedMethods: "*"
-            allowedHeaders: "*"
-            allowCredentials: true
-            maxAge: 3600
+          globalcors:
+            add-to-simple-url-handler-mapping: true
+            cors-configurations:
+              '[/**]':
+                allowedOriginPatterns: "*"
+                allowedMethods: "*"
+                allowedHeaders: "*"
+                allowCredentials: true
+                maxAge: 3600
 
 # ==================== 网关自定义配置 ====================
 ops-gateway:

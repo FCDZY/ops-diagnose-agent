@@ -1,8 +1,14 @@
 package com.aicoding.opsagent.core.agent.retry;
 
-import org.springframework.ai.openai.api.common.OpenAiApiClientErrorException;
-import org.springframework.ai.retry.NonTransientAiException;
-import org.springframework.ai.retry.TransientAiException;
+import com.openai.errors.BadRequestException;
+import com.openai.errors.InternalServerException;
+import com.openai.errors.NotFoundException;
+import com.openai.errors.OpenAIIoException;
+import com.openai.errors.OpenAIRetryableException;
+import com.openai.errors.OpenAIServiceException;
+import com.openai.errors.PermissionDeniedException;
+import com.openai.errors.RateLimitException;
+import com.openai.errors.UnauthorizedException;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.net.ConnectException;
@@ -13,8 +19,8 @@ import java.util.function.Predicate;
 /**
  * 集中判断"这个异常该不该重试"。
  *
- * <p>可重试：限流 429、5xx、连接失败、读写超时、Spring AI 标记为 Transient 的异常；
- * 不可重试：400/401/403 等客户端错误（NonTransientAiException / OpenAiApiClientErrorException）。
+ * <p>可重试：限流 429、5xx、连接失败、读写超时、OpenAI SDK 标记为 retryable 的异常；
+ * 不可重试：400/401/403/404 等客户端错误。
  * 更换模型厂商时只需要改这个类，Agent 循环不用动。
  */
 public final class RetryPolicy {
@@ -23,24 +29,33 @@ public final class RetryPolicy {
     }
 
     public static boolean isRetryable(Throwable error) {
-        if (contains(error, t -> t instanceof NonTransientAiException
-                || t instanceof OpenAiApiClientErrorException
+        if (contains(error, t -> t instanceof BadRequestException
+                || t instanceof UnauthorizedException
+                || t instanceof PermissionDeniedException
+                || t instanceof NotFoundException
                 || t instanceof IllegalArgumentException)) {
             return false;
         }
         return contains(error, t ->
-                t instanceof TransientAiException
+                t instanceof OpenAIRetryableException
+                        || t instanceof RateLimitException
+                        || t instanceof InternalServerException
+                        || t instanceof OpenAIIoException
                         || t instanceof SocketTimeoutException
                         || t instanceof ConnectException
                         || t instanceof HttpTimeoutException
                         || t instanceof java.io.IOException
-                        || (t instanceof RestClientResponseException response && isRetryableStatus(response.getStatusCode().value())));
+                        || (t instanceof RestClientResponseException response && isRetryableStatus(response.getStatusCode().value()))
+                        || (t instanceof OpenAIServiceException service
+                            && isRetryableStatus(service.statusCode())));
     }
 
     /** 是否是限流（用于把响应映射成 429，而不是笼统的 502） */
     public static boolean isRateLimited(Throwable error) {
         return contains(error, t ->
-                t instanceof RestClientResponseException response && response.getStatusCode().value() == 429);
+                t instanceof RateLimitException
+                        || (t instanceof OpenAIServiceException service && service.statusCode() == 429)
+                        || (t instanceof RestClientResponseException response && response.getStatusCode().value() == 429));
     }
 
     private static boolean isRetryableStatus(int status) {

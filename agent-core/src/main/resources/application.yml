@@ -74,19 +74,19 @@ spring:
       # 关键：Spring AI 会在 base-url 后面拼 /v1/chat/completions，
       # 所以这里只写到域名，不要写成 https://api.deepseek.com/v1（会变成 /v1/v1/...）
       base-url: https://api.deepseek.com
+      # Spring AI 2.0 配置扁平化：原来 chat.options.model / max-tokens 等挪到了 chat.* 下
       chat:
-        options:
-          # 显式写 deepseek-flash（快、便宜，适合多轮工具调用）。
-          # 注：deepseek-chat 目前是它的别名，也能用；但别名不在 /v1/models 列表里，
-          # 属于隐式约定，演示项目建议写明确可查的模型名。想要更强推理可换 deepseek-v4-pro。
-          model: deepseek-flash
-          # 诊断场景要的是稳定复现的推理，不是创意写作，温度调低
-          temperature: 0.2
-          # 【重要】deepseek-flash / deepseek-v4-pro 是推理模型，会先产出 reasoning_content（思考过程），
-          # 而推理 token 同样占用 max-tokens 预算。给太小（比如 2048）时，
-          # 推理一长，工具调用参数/最终报告就可能被截断 → 解析失败 → 降级成"拿半截文本当结论"。
-          # 所以给到 4096，保证"思考 + 结构化输出"都有空间。
-          max-tokens: 4096
+        # 显式写 deepseek-flash（快、便宜，适合多轮工具调用）。
+        # 注：deepseek-chat 目前是它的别名，也能用；但别名不在 /v1/models 列表里，
+        # 属于隐式约定，演示项目建议写明确可查的模型名。想要更强推理可换 deepseek-v4-pro。
+        model: deepseek-flash
+        # 诊断场景要的是稳定复现的推理，不是创意写作，温度调低
+        temperature: 0.2
+        # 【重要】deepseek-flash / deepseek-v4-pro 是推理模型，会先产出 reasoning_content（思考过程），
+        # 而推理 token 同样占用 max-tokens 预算。给太小（比如 2048）时，
+        # 推理一长，工具调用参数/最终报告就可能被截断 → 解析失败 → 降级成"拿半截文本当结论"。
+        # 所以给到 4096，保证"思考 + 结构化输出"都有空间。
+        max-tokens: 4096
     # 本项目知识库用关键词检索，不需要 Embedding 模型，关掉避免启动时创建无用 Bean
     model:
       embedding: none

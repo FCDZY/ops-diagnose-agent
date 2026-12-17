@@ -41,9 +41,8 @@ spring:
       image: none
       moderation: none
 
-  # Spring AI 1.1.2 的 RedisVectorStoreAutoConfiguration 没有对 EmbeddingModel 做条件判断，
-  # 缺少 Embedding 模型时会直接启动失败（"required a bean of type EmbeddingModel"），
-  # 所以 h2 模式下把这个自动配置排除掉：不创建 VectorStore Bean，检索自动回退为关键词。
+    # Redis VectorStore 自动配置需要 EmbeddingModel；h2 模式下 embedding 已关闭，
+    # 所以把这个自动配置排除掉：不创建 VectorStore Bean，检索自动回退为关键词。
   autoconfigure:
     exclude:
       - org.springframework.ai.vectorstore.redis.autoconfigure.RedisVectorStoreAutoConfiguration

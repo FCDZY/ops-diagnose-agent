@@ -4,7 +4,7 @@
 
 **用自然语言提问，让 AI 智能体自主查日志、查知识库，输出带证据链的故障诊断报告**
 
-Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · Function Calling Agent · OpenFeign · Nacos · SSE
+Spring Boot 4.0 · Spring Cloud 2025.1 · Spring Cloud Alibaba 2025.1 · Spring AI 2.0 · Function Calling Agent · OpenFeign · Nacos · SSE
 
 </div>
 
@@ -83,9 +83,9 @@ Spring Boot 3.5 · Spring Cloud Alibaba · Spring AI · Function Calling Agent �
 
 ## 核心设计（面试重点）
 
-**① 手写 Function Calling 循环，而不是用框架的自动工具执行**
+**① 手写 Function Calling 外层循环，工具执行交给 Spring AI `ToolCallingManager`**
 
-模型返回原生 `tool_calls`，但**循环仍由我们掌控**：`ToolCallingChatOptions.builder().internalToolExecutionEnabled(false)` 关掉框架自动执行，由 `FcAgent` 逐轮执行工具、拼接工具结果消息并回灌模型。换来 **可审计**（每一步都在返回的 `trace` 里，含 `llmMs/toolMs/toolSuccess`）、**可控**（轮次上限、提示词、降级策略）、**可讲**（能一行行解释 Agent 怎么运转）。
+模型返回原生 `tool_calls` 后，由 Spring AI 2.0 的 `ToolCallingManager.executeToolCalls(prompt, response)` 执行工具并生成下一轮消息；我们掌控外层轮次循环与 trace：用 `chatModel.getOptions().mutate()` 注入 `toolCallbacks`，通过 `OpsToolCallback` + `ToolInvocationRecorder` 记录每次工具调用耗时/成败（同时兜底未知工具的异常）。换来 **可审计**（每一步都在返回的 `trace` 里，含 `llmMs/toolMs/toolSuccess`）、**可控**（轮次上限、提示词、降级策略、超时重试、上下文裁剪）、**可讲**（能一行行解释 Agent 怎么运转）。
 
 **② 工具注册 = Spring 集合注入 + Map 索引**
 
@@ -315,7 +315,7 @@ event: error      data: {"message":"诊断执行失败：..."}
 ## 演示页、OpenAPI 与健康检查
 
 - **零构建演示页**：agent-core 直接托管静态页面，启动后访问 `http://127.0.0.1:8081/`——输入问题，实时看到 token 流式输出、`round / tool_start / tool_end / step` 时间线和最终统计（状态 / 轮次 / 总耗时 / Token / TraceId）。页面直连 agent-core（8081），不走网关，方便本地演示。
-- **OpenAPI / Swagger UI**：agent-core / log-service / rag-service 均引入 `springdoc-openapi-starter-webmvc-ui`（2.8.13），分别访问 `http://127.0.0.1:8081/swagger-ui.html`、`8082`、`8083`；OpenAPI JSON 在 `/v3/api-docs`。网关只代理 `/api/**`，所以 Swagger 直接走服务端口。
+- **OpenAPI / Swagger UI**：agent-core / log-service / rag-service 均引入 `springdoc-openapi-starter-webmvc-ui`（3.0.0，适配 Spring Boot 4），分别访问 `http://127.0.0.1:8081/swagger-ui.html`、`8082`、`8083`；OpenAPI JSON 在 `/v3/api-docs`。网关只代理 `/api/**`，所以 Swagger 直接走服务端口。
 - **Actuator 健康检查**：四个服务均暴露 `/actuator/health`（`health,info,metrics`），网关 `/actuator/health` 走白名单无需 token；`/actuator/metrics` 需要 token。
 - **分布式 traceId**：所有服务接受/生成请求头 `X-Trace-Id`，写入 MDC 并出现在日志 `%X{traceId:-}` 以及 `DiagnoseResponse.traceId` / SSE `start` 事件；Feign 调用通过 `FeignTraceConfig` 透传给下游。
 
@@ -363,19 +363,19 @@ agent_cloud/
 
 | 组件 | 版本 |
 |---|---|
-| Spring Boot | 3.5.6 |
-| Spring Cloud | 2025.0.0 |
-| Spring Cloud Alibaba | 2025.0.0.0 |
-| Spring AI | 1.1.2（`spring-ai-starter-model-openai`） |
-| Nacos | Server 3.2.4（本地实测；客户端由 SCA 2025.0.0.0 管理） |
+| Spring Boot | 4.0.10 |
+| Spring Cloud | 2025.1.5 |
+| Spring Cloud Alibaba | 2025.1.0.0 |
+| Spring AI | 2.0.3（`spring-ai-starter-model-openai`、`spring-ai-starter-vector-store-redis`） |
+| Nacos | Server 3.2.4（本地实测；客户端由 SCA 2025.1.0.0 管理） |
 | 大模型 | DeepSeek `deepseek-flash`（OpenAI 兼容协议） |
 | Embedding | 通义 `qwen3.7-text-embedding`（dim 2048，OpenAI 兼容协议） |
-| 向量库 | Redis Stack（RediSearch HNSW，`spring-ai-starter-vector-store-redis` 1.1.2） |
+| 向量库 | Redis Stack（RediSearch HNSW，`spring-ai-starter-vector-store-redis` 2.0.3；`jedis.version` 覆盖为 7.4.1，并指定 `spring.data.redis.client-type=jedis`） |
 | 数据库 | MySQL 8（生产路径）/ H2 内存库（演示兜底） |
 | JDK | 编译目标 21 |
 
-> **版本对应关系**（面试高频）：Boot 3.5.x ←→ Cloud 2025.0.0 ←→ SCA 2025.0.0.0 ←→ Spring AI 1.1.x，
-> 四者必须在同一条"代际线"上，跨代际混用基本起不来。
+> **版本对应关系**（面试高频）：Boot 4.0.x ←→ Cloud 2025.1.x ←→ SCA 2025.1.0.0 ←→ Spring AI 2.0.x，
+> 四者必须在同一条"代际线"上，跨代际混用基本起不来。SCA 2025.1.0.0 对齐 Boot 4.0.x，升 Boot 4.1+ 需重新确认 SCA 兼容性。
 
 ---
 

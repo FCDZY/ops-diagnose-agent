@@ -11,9 +11,9 @@
   3. 统一编译参数：JDK 版本、编码。
 
   版本对应关系（这是面试高频问题，务必记住对应表而不是死记版本号）：
-    Spring Boot 3.5.6  ←→  Spring Cloud 2025.0.0
-    Spring Cloud Alibaba 2025.0.0.0  ←→  Spring Boot 3.5.x + Spring Cloud 2025.0.0
-    Spring AI 1.1.2  ←→  Spring Boot 3.5.x
+    Spring Boot 4.0.10  ←→  Spring Cloud 2025.1.5
+    Spring Cloud Alibaba 2025.1.0.0  ←→  Spring Boot 4.0.x + Spring Cloud 2025.1.x
+    Spring AI 2.0.3  ←→  Spring Boot 4.0.x
   四者必须落在同一条"代际线"上，跨代际混用 100% 起不来。
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
@@ -33,7 +33,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>3.5.6</version>
+        <version>4.0.10</version>
         <relativePath/>
     </parent>
 
@@ -58,7 +58,7 @@
 
     <properties>
         <!--
-          本机只有 JDK 23，而 Spring Boot 3.5 官方支持 JDK 17~24，
+          本机只有 JDK 23，Spring Boot 4.0 要求 JDK 17+，
           因此编译目标锁定 21（LTS）：JDK 23 的 javac 以 release=21 编译，
           产出的字节码在 17/21/23 的 JRE 上都能跑，避免面试官用 JDK 17 跑不起来。
           如果你的 JDK 是 17，把这两个值改成 17 即可，其他都不用动。
@@ -69,12 +69,15 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
         <!-- ===== 四件套版本，一处改动全局生效 ===== -->
-        <spring-boot.version>3.5.6</spring-boot.version>
-        <spring-cloud.version>2025.0.0</spring-cloud.version>
-        <spring-cloud-alibaba.version>2025.0.0.0</spring-cloud-alibaba.version>
-        <spring-ai.version>1.1.2</spring-ai.version>
+        <spring-boot.version>4.0.10</spring-boot.version>
+        <spring-cloud.version>2025.1.5</spring-cloud.version>
+        <spring-cloud-alibaba.version>2025.1.0.0</spring-cloud-alibaba.version>
+        <spring-ai.version>2.0.3</spring-ai.version>
+        <!-- Spring AI 2.0.3 的 RedisVectorStore 用到了 jedis 7.4.x 才有的 RedisClient，
+             Boot 4.0.10 BOM 默认管到 7.0.0，不覆盖的话 Redis 向量自动配置会因类缺失静默跳过 -->
+        <jedis.version>7.4.1</jedis.version>
         <!-- springdoc（OpenAPI / Swagger UI），不在 Spring Boot BOM 里，需显式版本 -->
-        <springdoc.version>2.8.13</springdoc.version>
+        <springdoc.version>3.0.0</springdoc.version>
     </properties>
 
     <!--

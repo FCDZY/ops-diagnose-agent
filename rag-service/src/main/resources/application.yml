@@ -58,6 +58,9 @@ spring:
       host: ${REDIS_HOST:192.168.212.131}
       port: ${REDIS_PORT:6380}
       timeout: 3000ms
+      # Spring AI 的 Redis 向量检索需要 JedisConnectionFactory；
+      # 不指定时 classpath 上有 lettuce（Spring Boot 默认）就不会创建 Jedis 连接工厂
+      client-type: jedis
 
   ai:
     model:
@@ -74,12 +77,12 @@ spring:
       embedding:
         # 密码优先级：环境变量 DASHSCOPE_API_KEY > 本地密钥文件 app.secrets.dashscope-api-key > 占位符
         api-key: ${DASHSCOPE_API_KEY:${app.secrets.dashscope-api-key:sk-REPLACE_WITH_YOUR_DASHSCOPE_KEY}}
-        # 通义千问 OpenAI 兼容接口；注意 base-url 已带 /v1，所以把 embeddings-path 改成 /embeddings
+        # 通义千问 OpenAI 兼容接口；Spring AI 2.0 基于官方 OpenAI SDK，SDK 会自己拼 /embeddings，
+        # 所以 base-url 保留 /v1 即可，不再需要 embeddings-path 配置
         base-url: ${DASHSCOPE_BASE_URL:https://ws-elzfgpbb4mg8irtg.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}
-        embeddings-path: ${DASHSCOPE_EMBEDDINGS_PATH:/embeddings}
-        options:
-          model: ${EMBEDDING_MODEL:qwen3.7-text-embedding}
-          dimensions: 2048
+        # Spring AI 2.0 配置扁平化：model / dimensions 从 options 下提到 embedding 下
+        model: ${EMBEDDING_MODEL:qwen3.7-text-embedding}
+        dimensions: 2048
     vectorstore:
       redis:
         # 首次启动自动创建向量索引（schema）；已有索引时会跳过

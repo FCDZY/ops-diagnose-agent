@@ -13,7 +13,7 @@ import com.aicoding.opsagent.core.dto.DiagnoseResponse;
 import com.aicoding.opsagent.core.dto.AgentStep;
 import com.aicoding.opsagent.core.dto.ToolInfo;
 import com.aicoding.opsagent.core.dto.ToolInvocation;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
