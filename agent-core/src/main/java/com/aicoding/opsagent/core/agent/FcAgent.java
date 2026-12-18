@@ -21,7 +21,6 @@ import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
-import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.model.MessageAggregator;
 import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
@@ -149,20 +148,24 @@ public class FcAgent {
 
             // ---- 情况 2：模型请求调用工具（一次可能多个）：协议细节交给 ToolCallingManager ----
             // 它负责执行每个 tool_call、按 id 生成 ToolResponseMessage，并返回新的消息历史。
-            // 模型可能幻觉出未注册的工具名，框架此时会抛 IllegalStateException；
-            // 为了保持“工具异常转为错误 Observation 回灌”的约定，这种情况降级为手动执行。
-            ToolExecutionResult result = null;
-            if (toolCalls.stream().allMatch(toolCall -> toolRegistry.contains(toolCall.name()))) {
-                ToolInvocationRecorder.start();
-                try {
-                    result = toolCallingManager.executeToolCalls(prompt, response);
-                } catch (RuntimeException e) {
-                    ToolInvocationRecorder.drain();
-                    log.warn("ToolCallingManager 执行失败，降级为手动执行工具: {}", e.getMessage());
-                }
+            // 模型可能幻觉出未注册的工具名：此时先拦下，整批走手动路径（尚未执行任何工具，回放安全）。
+            boolean allKnown = toolCalls.stream().allMatch(toolCall -> toolRegistry.contains(toolCall.name()));
+            if (!allKnown) {
+                messages = fallbackExecuteTools(step, text, llmMs, messages, assistant, toolCalls,
+                        trace, toolInvocations, null);
+                continue;
             }
-            if (result == null) {
-                messages = fallbackExecuteTools(step, text, llmMs, assistant, toolCalls,
+            // 已经进入 ToolCallingManager 后，如果中途抛异常，其中可能已有工具执行过；
+            // 不能整批重放（写工具会被重复执行），只把本轮 tool_calls 标记为失败 Observation 回灌，
+            // 让模型下一轮自行决定重试或换工具。
+            ToolExecutionResult result;
+            ToolInvocationRecorder.start();
+            try {
+                result = toolCallingManager.executeToolCalls(prompt, response);
+            } catch (RuntimeException e) {
+                ToolInvocationRecorder.drain();
+                log.warn("ToolCallingManager 执行失败，不再重放工具，返回错误观测: {}", e.getMessage());
+                messages = failedToolResponses(step, text, llmMs, messages, assistant, toolCalls, e,
                         trace, toolInvocations, null);
                 continue;
             }
@@ -177,15 +180,6 @@ public class FcAgent {
                 trace.add(new AgentStep(step, text, toolCall.name(), toolCall.arguments(),
                         observations.getOrDefault(toolCall.id(), ""), llmMs,
                         invocation.costMs(), invocation.success()));
-            }
-
-            // 工具被标记为 returnDirect 时，直接把工具返回的内容当作最终答案
-            if (result.returnDirect()) {
-                List<Generation> generations = ToolExecutionResult.buildGenerations(result);
-                String answer = generations.isEmpty() ? "" : generations.get(0).getOutput().getText();
-                conversationMemory.append(conversationId, question, answer);
-                return buildResponse(conversationId, question, STATUS_FINISHED, answer, step, begin,
-                        trace, usage, toolInvocations);
             }
 
             // 下一轮的消息历史由框架根据 tool_calls 与工具响应拼好
@@ -261,18 +255,20 @@ public class FcAgent {
                 for (AssistantMessage.ToolCall toolCall : toolCalls) {
                     sink.onToolStart(step, toolCall.name(), toolCall.arguments());
                 }
-                ToolExecutionResult result = null;
-                if (allKnown) {
-                    ToolInvocationRecorder.start();
-                    try {
-                        result = toolCallingManager.executeToolCalls(prompt, full);
-                    } catch (RuntimeException e) {
-                        ToolInvocationRecorder.drain();
-                        log.warn("ToolCallingManager 执行失败，降级为手动执行工具: {}", e.getMessage());
-                    }
+                if (!allKnown) {
+                    // 未知名工具：尚未进入 manager、没有工具执行过，整批手动路径是安全的
+                    messages = fallbackExecuteTools(step, text, llmMs, messages, assistant, toolCalls,
+                            trace, toolInvocations, sink);
+                    continue;
                 }
-                if (result == null) {
-                    messages = fallbackExecuteTools(step, text, llmMs, assistant, toolCalls,
+                ToolExecutionResult result;
+                ToolInvocationRecorder.start();
+                try {
+                    result = toolCallingManager.executeToolCalls(prompt, full);
+                } catch (RuntimeException e) {
+                    ToolInvocationRecorder.drain();
+                    log.warn("ToolCallingManager 执行失败，不再重放工具，返回错误观测: {}", e.getMessage());
+                    messages = failedToolResponses(step, text, llmMs, messages, assistant, toolCalls, e,
                             trace, toolInvocations, sink);
                     continue;
                 }
@@ -289,15 +285,6 @@ public class FcAgent {
                             llmMs, invocation.costMs(), invocation.success());
                     trace.add(stepRecord);
                     sink.onStep(stepRecord);
-                }
-                if (result.returnDirect()) {
-                    List<Generation> generations = ToolExecutionResult.buildGenerations(result);
-                    String answer = generations.isEmpty() ? "" : generations.get(0).getOutput().getText();
-                    conversationMemory.append(conversationId, question, answer);
-                    DiagnoseResponse response = buildResponse(conversationId, question, STATUS_FINISHED,
-                            answer, step, begin, trace, usage, toolInvocations);
-                    sink.onDone(response);
-                    return response;
                 }
                 messages = new ArrayList<>(result.conversationHistory());
             }
@@ -566,17 +553,24 @@ public class FcAgent {
     }
 
     /**
-     * 手动执行工具调用并构造回灌消息：模型幻觉出未注册工具、或 ToolCallingManager 抛异常时的兜底路径。
+     * 手动执行工具调用并构造回灌消息：仅在模型给出未注册工具名时使用。
+     * 此时 ToolCallingManager 还没有执行任何工具，整批逐个执行不会重放已生效的调用；
+     * 注意：如果 manager 执行中途抛异常，应走 {@link #failedToolResponses}，绝不能回到这里重放整批工具
+     * （否则已执行的写工具会被重复执行；当前 search_logs / search_knowledge 只读，但语义上不应依赖这一点）。
      * 未知工具由 ToolRegistry 返回可读的错误文本，模型下一轮可以据此自我修正。
+     * 必须在已有消息历史（System / User / 之前轮次）之后追加 assistant(toolCalls) 与 ToolResponseMessage，
+     * 否则下一轮模型会丢失系统提示词和用户问题。
      * 流式场景的 onToolStart 由调用方在进入本方法前发出。
      */
     private List<Message> fallbackExecuteTools(int step, String text, long llmMs,
+                                               List<Message> messages,
                                                AssistantMessage assistant,
                                                List<AssistantMessage.ToolCall> toolCalls,
                                                List<AgentStep> trace,
                                                List<ToolInvocation> toolInvocations,
                                                AgentEventSink sink) {
-        List<Message> next = new ArrayList<>();
+        // 保留进入本轮前的完整历史，只在其后拼接本轮 assistant 与工具响应
+        List<Message> next = new ArrayList<>(messages);
         next.add(assistant);
         List<ToolResponseMessage.ToolResponse> responses = new ArrayList<>();
         for (AssistantMessage.ToolCall toolCall : toolCalls) {
@@ -592,6 +586,40 @@ public class FcAgent {
             }
             responses.add(new ToolResponseMessage.ToolResponse(toolCall.id(), toolCall.name(),
                     execution.observation()));
+        }
+        next.add(ToolResponseMessage.builder().responses(responses).build());
+        return next;
+    }
+
+    /**
+     * ToolCallingManager 执行中途抛异常时的安全兜底：不再调用任何工具（避免重复执行副作用），
+     * 只把本轮每个 tool_call 填成失败 Observation 回灌给模型，由模型下一轮重试或换工具。
+     * 代价是拿不到本轮已成功执行的工具结果（Spring AI 没有暴露部分执行结果），对本项目只读工具可接受。
+     */
+    private List<Message> failedToolResponses(int step, String text, long llmMs,
+                                              List<Message> messages,
+                                              AssistantMessage assistant,
+                                              List<AssistantMessage.ToolCall> toolCalls,
+                                              RuntimeException failure,
+                                              List<AgentStep> trace,
+                                              List<ToolInvocation> toolInvocations,
+                                              AgentEventSink sink) {
+        String observation = "错误：工具执行器内部异常（" + failure.getClass().getSimpleName()
+                + "），本轮工具调用未完成，可重试或改用其他工具: " + failure.getMessage();
+        List<Message> next = new ArrayList<>(messages);
+        next.add(assistant);
+        List<ToolResponseMessage.ToolResponse> responses = new ArrayList<>();
+        for (AssistantMessage.ToolCall toolCall : toolCalls) {
+            ToolInvocation invocation = new ToolInvocation(toolCall.name(), 0L, false);
+            toolInvocations.add(invocation);
+            AgentStep stepRecord = new AgentStep(step, text, toolCall.name(), toolCall.arguments(),
+                    observation, llmMs, 0L, false);
+            trace.add(stepRecord);
+            if (sink != null) {
+                sink.onToolEnd(step, invocation);
+                sink.onStep(stepRecord);
+            }
+            responses.add(new ToolResponseMessage.ToolResponse(toolCall.id(), toolCall.name(), observation));
         }
         next.add(ToolResponseMessage.builder().responses(responses).build());
         return next;

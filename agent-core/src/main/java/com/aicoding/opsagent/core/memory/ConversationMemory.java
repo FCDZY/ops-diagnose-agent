@@ -2,14 +2,19 @@ package com.aicoding.opsagent.core.memory;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayDeque;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 简单的对话记忆。
@@ -26,6 +31,10 @@ import java.util.concurrent.ConcurrentHashMap;
  *       就看不到上文了（负载均衡不保证会话粘性）；</li>
  *   <li><b>重启即丢</b>，也无法做多实例共享和过期管理。</li>
  * </ol>
+ *
+ * <p><b>内存增长防护（演示项目也做了）</b>：每个会话只保留最近 {@code maxTurns} 轮；
+ * 每次读写刷新 lastAccess，{@link #cleanupExpired()} 定时清理超过 TTL 未访问的会话；
+ * 会话总数超过上限时按最久未访问淘汰，避免调用方用不同 conversationId 把内存刷爆。
  *
  * <p><b>生产怎么做？</b>把本类的 {@code Map} 换成 Redis：
  * <pre>
@@ -51,11 +60,30 @@ public class ConversationMemory {
     /** 保留最近几轮，超出的丢弃（记忆不是越多越好，太多会挤占上下文、也会引入噪声） */
     private final int maxTurns;
 
-    /** key = conversationId，value = 最近的若干轮问答（最新的在队首） */
-    private final Map<String, Deque<Turn>> store = new ConcurrentHashMap<>();
+    /** 会话空闲过期时间（毫秒），超过该时间未读写的会话会被定时清理 */
+    private final long ttlMillis;
 
-    public ConversationMemory(@Value("${ops-agent.agent.memory-max-turns:5}") int maxTurns) {
-        this.maxTurns = maxTurns;
+    /** 最多保留的会话数，防止大量不同 conversationId 无限占用内存 */
+    private final int maxConversations;
+
+    /** 访问序号，用于淘汰最久未访问的会话（同一毫秒内多次访问也能稳定排序） */
+    private final AtomicLong accessSequence = new AtomicLong();
+
+    /** key = conversationId，value = 会话记忆（每个会话最近若干轮问答 + 最近访问时间/序号） */
+    private final Map<String, Conversation> store = new ConcurrentHashMap<>();
+
+    @Autowired
+    public ConversationMemory(@Value("${ops-agent.agent.memory-max-turns:5}") int maxTurns,
+                              @Value("${ops-agent.agent.memory-ttl-minutes:30}") long ttlMinutes,
+                              @Value("${ops-agent.agent.memory-max-conversations:1000}") int maxConversations) {
+        this.maxTurns = Math.max(1, maxTurns);
+        this.ttlMillis = TimeUnit.MINUTES.toMillis(Math.max(0, ttlMinutes));
+        this.maxConversations = Math.max(1, maxConversations);
+    }
+
+    /** 单元测试/单参数构造：默认 TTL 30 分钟、最多 1000 个会话 */
+    public ConversationMemory(int maxTurns) {
+        this(maxTurns, 30, 1000);
     }
 
     /** 追加一轮问答；conversationId 为空表示单次对话，不记录 */
@@ -63,14 +91,20 @@ public class ConversationMemory {
         if (conversationId == null || conversationId.isBlank()) {
             return;
         }
-        Deque<Turn> turns = store.computeIfAbsent(conversationId, key -> new ArrayDeque<>());
-        synchronized (turns) {
-            turns.addFirst(new Turn(question, answer));
-            while (turns.size() > maxTurns) {
-                turns.removeLast();
+        Conversation conversation = store.computeIfAbsent(conversationId, key -> new Conversation());
+        int kept;
+        synchronized (conversation.turns) {
+            conversation.turns.addFirst(new Turn(question, answer));
+            while (conversation.turns.size() > maxTurns) {
+                conversation.turns.removeLast();
             }
+            conversation.touch(accessSequence.incrementAndGet());
+            kept = conversation.turns.size();
         }
-        log.debug("会话 [{}] 记忆已更新，当前保留 {} 轮", conversationId, turns.size());
+        if (store.size() > maxConversations) {
+            evictOldestOverflow();
+        }
+        log.debug("会话 [{}] 记忆已更新，当前保留 {} 轮", conversationId, kept);
     }
 
     /** 读取历史（最新的在前） */
@@ -78,12 +112,48 @@ public class ConversationMemory {
         if (conversationId == null || conversationId.isBlank()) {
             return List.of();
         }
-        Deque<Turn> turns = store.get(conversationId);
-        if (turns == null) {
+        Conversation conversation = store.get(conversationId);
+        if (conversation == null) {
             return List.of();
         }
-        synchronized (turns) {
-            return List.copyOf(turns);
+        synchronized (conversation.turns) {
+            conversation.touch(accessSequence.incrementAndGet());
+            return List.copyOf(conversation.turns);
+        }
+    }
+
+    /**
+     * 定时清理过期会话，防止调用方传入大量 conversationId 导致内存只增不减。
+     * 默认每 60 秒执行一次，TTL 默认 30 分钟，可通过配置调整。
+     */
+    @Scheduled(fixedDelayString = "${ops-agent.agent.memory-cleanup-interval-ms:60000}")
+    public void cleanupExpired() {
+        long now = System.currentTimeMillis();
+        int removed = 0;
+        for (Map.Entry<String, Conversation> entry : store.entrySet()) {
+            Conversation conversation = entry.getValue();
+            synchronized (conversation.turns) {
+                if (now - conversation.lastAccessMillis >= ttlMillis
+                        && store.remove(entry.getKey(), conversation)) {
+                    removed++;
+                }
+            }
+        }
+        if (removed > 0) {
+            log.debug("清理过期会话 {} 个，当前会话数 {}", removed, store.size());
+        }
+    }
+
+    /** 会话总数超限时，淘汰最久未访问的会话 */
+    private void evictOldestOverflow() {
+        while (store.size() > maxConversations) {
+            Map.Entry<String, Conversation> oldest = store.entrySet().stream()
+                    .min(Comparator.comparingLong(e -> e.getValue().accessSequence))
+                    .orElse(null);
+            if (oldest == null) {
+                return;
+            }
+            store.remove(oldest.getKey(), oldest.getValue());
         }
     }
 
@@ -106,6 +176,18 @@ public class ConversationMemory {
 
     public void clear(String conversationId) {
         store.remove(conversationId);
+    }
+
+    /** 一个会话的记忆：最近若干轮问答（最新在队首）+ 最近访问时间/访问序号 */
+    private static final class Conversation {
+        private final Deque<Turn> turns = new ArrayDeque<>();
+        private volatile long lastAccessMillis = System.currentTimeMillis();
+        private volatile long accessSequence;
+
+        private void touch(long sequence) {
+            this.lastAccessMillis = System.currentTimeMillis();
+            this.accessSequence = sequence;
+        }
     }
 
     private String abbreviate(String text, int maxLength) {

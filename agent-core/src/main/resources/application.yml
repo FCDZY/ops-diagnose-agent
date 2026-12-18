@@ -99,6 +99,12 @@ ops-agent:
     max-steps: 6
     # 对话记忆保留最近几轮问答
     memory-max-turns: 5
+    # 会话空闲过期时间（分钟）：超过该时间未访问的会话会被定时清理，防止内存只增不减
+    memory-ttl-minutes: 30
+    # 最多保留的会话数：超过上限时淘汰最久未访问的会话（防止大量不同 conversationId 撑爆内存）
+    memory-max-conversations: 1000
+    # 过期会话清理间隔（毫秒）
+    memory-cleanup-interval-ms: 60000
     # 单次诊断总超时（软超时：每轮、每个流式分片、每次工具调用前检查）
     total-timeout: 60s
     # 模型调用重试：只重试 429/5xx/超时/连接错误，退避等待也受总超时约束

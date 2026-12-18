@@ -40,4 +40,37 @@ class ConversationMemoryTest {
         memory.clear("c1");
         assertThat(memory.render("c1")).isEmpty();
     }
+
+    @Test
+    void expiredConversationIsRemovedByCleanup() {
+        // ttl=0 表示立即可过期，便于单测验证清理逻辑
+        ConversationMemory memory = new ConversationMemory(3, 0, 100);
+        memory.append("c1", "q", "a");
+
+        memory.cleanupExpired();
+
+        assertThat(memory.history("c1")).isEmpty();
+    }
+
+    @Test
+    void activeConversationIsKeptByCleanup() {
+        ConversationMemory memory = new ConversationMemory(3);
+        memory.append("c1", "q", "a");
+
+        memory.cleanupExpired();
+
+        assertThat(memory.history("c1")).hasSize(1);
+    }
+
+    @Test
+    void oldestConversationIsEvictedWhenCapacityExceeded() {
+        ConversationMemory memory = new ConversationMemory(3, 30, 2);
+        memory.append("c1", "q1", "a1");
+        memory.append("c2", "q2", "a2");
+        memory.append("c3", "q3", "a3");
+
+        assertThat(memory.history("c1")).isEmpty();
+        assertThat(memory.history("c2")).hasSize(1);
+        assertThat(memory.history("c3")).hasSize(1);
+    }
 }
